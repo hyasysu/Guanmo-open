@@ -2,7 +2,7 @@ import type { AgentConfig, AgentProgressStage, AgentStep, AgentResult, AgentRunR
 import type { ChatMessageSource, ModelMessage, ReadingArtifactMessageReference } from '@/services/ai/types'
 import { getAiClient, isAiReady } from '@/services/ai/aiClient'
 import { getAllTools, getTool, getToolDescriptions, getToolsForLLM } from './toolRegistry'
-import { registerBuiltinTools } from './tools'
+import { contextFileVersionMatches, registerBuiltinTools } from './tools'
 import { allowsCoreReadQuery, qualifyAgentCoreReadTools, qualifyCandidates, qualifyTool } from './toolEligibility'
 import { currentToolEligibilityContext } from './toolEligibilityContext'
 import { normalizeActionMessage, parseToolCall, stripToolCallJson } from './toolCallParser'
@@ -15,6 +15,7 @@ import {
   isWebComparisonIntent,
   isFileSummaryIntent,
   isDocumentRewriteIntent,
+  isExplicitFullFileReadIntent,
   type Capability,
   type AppContext,
 } from './intentDetector'
@@ -25,6 +26,7 @@ import {
   isWriteTool,
   isReadTool,
   getToolTokenBudget,
+  normalizeAgentToolNames,
   type AgentToolName,
 } from './toolSelector'
 import { getAgentScopeContext } from '@/services/aiScope'
@@ -98,8 +100,8 @@ actionMessage 必须是简短的单行行动说明，只描述接下来要做的
 当你能直接回答时，直接输出答案文本。
 
 选区上下文读取规则：
-1. selection 标签正文已直接提供；问题明确提到上下文、前后文、结合上下文、附近内容、周围内容，或依赖原因、推导、对比、正确性时，优先调用 read_selection_context。
-2. 工具顺序固定为：选区正文 → read_selection_context Level 1 → 必要时 Level 2 → 用户明确要求全文时 read_context_file。不得因为存在 selection 标签就默认读取全文。
+1. selection 标签正文已直接提供；用户明确要求读取或结合选区外内容，或选区正文不足以回答且需要周围内容时，才调用 read_selection_context；仅提及上下文等词不代表需要读取。
+2. 需要额外读取时，工具顺序为：选区正文 → read_selection_context Level 1 → 必要时 Level 2 → 用户明确要求全文时 read_context_file。不得因为存在 selection 标签就默认读取全文。
 3. 用户明确说“上文、上方、前面、之前”时传 direction=before；说“下文、下方、下面、后面、之后、后续”时传 direction=after；说“前后文、两侧、周围”时传 direction=both；未指定方向时传 direction=auto。明确方向是硬约束，禁止用 auto 代替。
 4. read_selection_context 必须先调用 Level 1：总预算 700 tokens。direction=auto 按语义相关性读取；before/after/both 按指定方向和文档顺序读取。框选 Markdown 标题并读取 after 时，范围是该标题及其子标题管辖的正文。
 5. 只有原因、推导、对比、关系、错误分析等问题在 Level 1 后仍明显信息不足，或选区是孤立片段时，才调用 Level 2；累计预算扩展到 1400 tokens，且只返回 Level 1 尚未读取的新增 Chunk。同一轮禁止跳级或重复读取同一层。
@@ -137,7 +139,8 @@ actionMessage 必须是简短的单行行动说明，只描述接下来要做的
 知识库与文件读取的规则：
 1. search_knowledge 可以检索本地知识库中已索引的文档，即使目标文件当前未打开、未添加到聊天框上下文，也可以调用它查询和回答。
 2. 不得仅因为用户没有添加文件 tag、文件未打开或当前上下文没有正文，就声称无法查询知识库；应先调用 search_knowledge 获取已索引片段。
-3. read_context_file 用于读取用户已添加到聊天框上下文的精确文件内容；文件未打开但已添加为上下文时，仍可以调用 read_context_file 读取磁盘内容。
+3. read_context_file 是唯一的文件正文读取工具。每次传入具体 Markdown 文件绝对路径；文件 tag 只允许该文件，文件夹 tag 只授权其目录范围，不得列目录、扫描目录或猜测目标文件。outline 只读标题目录，不构成正文证据；section 需传 outline 返回的 headingLine 和 version；range 首读传 startLine 和可选 endLine；full 从文件开头分页。续读传上次 nextOffset、version，并保持相同 path、mode 和原章节/行范围，直到 nextOffset 为 null。不得传 maxLength 或自行指定初始偏移。
+只根据实际读到的内容分析，区分推断和原文；不同版本的知识库片段不能冒充文件原文。目标章节或文件不明确时先查看 outline 或说明歧义并询问，不要猜测。选区之外的相邻正文优先用 read_selection_context；只有用户明确要求阅读全文或全文分析时，选区文件才允许用 read_context_file 的 full 模式。
 4. 只有需要精确读取整份未授权文件、或需要修改文件时，才要求用户添加目标文件上下文；修改文件还必须目标文件已打开。
 5. 如果 search_knowledge 只返回片段而不足以完整总结整篇文章，应基于片段说明当前结论范围，并提示用户添加目标文件以读取完整原文。
 6. 用户询问具体日期、编号或名称时，先检查本轮已返回的全部知识库片段，定位直接包含目标条目的正文或表格行；不得仅按相关度顺序采用背景块，也不得用周目标、概述或验收替代具体条目。
@@ -180,31 +183,32 @@ function truncate(text: string, maxLen: number): string {
 }
 
 function truncateKnowledgeResult(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text
   try {
     const parsed = JSON.parse(text)
     if (!isPlainObject(parsed) || !Array.isArray(parsed.results)) return truncate(text, maxLen)
-    const totalResultCount = parsed.results.length
+    const totalResultCount = typeof parsed.totalResultCount === 'number'
+      ? parsed.totalResultCount : parsed.results.length
+    const seen = new Set<string>()
     const included: unknown[] = []
+    const serialize = (results: unknown[]) => JSON.stringify({
+      ...parsed,
+      status: results.length > 0 || totalResultCount === 0 ? parsed.status : 'truncated',
+      resultCount: results.length,
+      totalResultCount,
+      omittedResultCount: totalResultCount - results.length,
+      results,
+    }, null, 2)
+    const withReference = (result: unknown) => isPlainObject(result)
+      ? { ...result, referenceId: '[S999999999]' } : result
     for (const result of parsed.results) {
-      const candidate = JSON.stringify({
-        ...parsed,
-        resultCount: included.length + 1,
-        totalResultCount,
-        omittedResultCount: totalResultCount - included.length - 1,
-        results: [...included, result],
-      }, null, 2)
-      if (candidate.length > maxLen) break
+      const key = isPlainObject(result) && result.chunkId && result.contentHash
+        ? JSON.stringify([result.chunkId, result.contentHash]) : undefined
+      if (key && seen.has(key)) continue
+      if (serialize([...included, result].map(withReference)).length > maxLen) continue
+      if (key) seen.add(key)
       included.push(result)
     }
-    return JSON.stringify({
-      ...parsed,
-      status: included.length > 0 ? parsed.status : 'truncated',
-      resultCount: included.length,
-      totalResultCount,
-      omittedResultCount: totalResultCount - included.length,
-      results: included,
-    }, null, 2)
+    return serialize(included)
   } catch {
     return truncate(text, maxLen)
   }
@@ -405,6 +409,7 @@ function extractKnowledgeSourcesFromResult(result: string): ChatMessageSource[] 
         heading: typeof item.heading === 'string' ? item.heading : undefined,
         startLine: item.startLine,
         endLine: item.endLine,
+        ...(typeof item.contentHash === 'string' && item.contentHash ? { contentHash: item.contentHash } : {}),
       }]
     })
   } catch {
@@ -445,7 +450,8 @@ function extractSelectionContextSourcesFromResult(result: string): ChatMessageSo
 function extractContextFileSourcesFromResult(result: string): ChatMessageSource[] {
   try {
     const parsed = JSON.parse(result)
-    if (!isPlainObject(parsed) || !isPlainObject(parsed.source)) return []
+    if (!isPlainObject(parsed) || !isPlainObject(parsed.source)
+      || typeof parsed.content !== 'string' || parsed.content.length === 0) return []
     const source = parsed.source
     if (
       typeof source.filePath !== 'string'
@@ -463,6 +469,7 @@ function extractContextFileSourcesFromResult(result: string): ChatMessageSource[
       heading: typeof source.title === 'string' ? source.title : undefined,
       startLine: source.startLine,
       endLine: source.endLine,
+      ...(typeof source.contentHash === 'string' ? { contentHash: source.contentHash } : {}),
     }]
   } catch {
     return []
@@ -505,7 +512,7 @@ function extractSourcesFromToolResult(toolName: string, result: string): ChatMes
   }
   if (toolName === 'search_knowledge') return extractKnowledgeSourcesFromResult(result)
   if (toolName === 'read_selection_context') return extractSelectionContextSourcesFromResult(result)
-  if (toolName === 'read_context_file') return extractContextFileSourcesFromResult(result)
+  if (toolName === 'read_context_file' || toolName === 'read_attachment') return extractContextFileSourcesFromResult(result)
   if (toolName === 'web_search') return extractWebSourcesFromResult(result)
   return []
 }
@@ -521,8 +528,8 @@ function findSourceReferenceIdForToolPayload(
 ): string | undefined {
   const parsed = toolName === 'read_selection_context'
     ? { source: payload.source, chunks: [payload.chunk] }
-    : toolName === 'read_context_file'
-      ? { source: payload.source }
+    : toolName === 'read_context_file' || toolName === 'read_attachment'
+      ? { source: payload.source, content: payload.content }
       : { results: [payload] }
   const source = extractSourcesFromToolResult(toolName, JSON.stringify(parsed))[0]
   return source ? findSourceReferenceId(registry, source) : undefined
@@ -533,7 +540,7 @@ function annotateToolResultWithSourceReferences(
   result: string,
   registry: SourceReferenceRegistry,
 ): string {
-  if (!['search_memory', 'search_knowledge', 'read_selection_context', 'read_context_file', 'web_search'].includes(toolName)) {
+  if (!['search_memory', 'search_knowledge', 'read_selection_context', 'read_context_file', 'read_attachment', 'web_search'].includes(toolName)) {
     return result
   }
 
@@ -571,7 +578,7 @@ function annotateToolResultWithSourceReferences(
       }, null, 2)
     }
 
-    if (toolName === 'read_context_file' && isPlainObject(parsed.source)) {
+    if ((toolName === 'read_context_file' || toolName === 'read_attachment') && isPlainObject(parsed.source)) {
       const id = findSourceReferenceIdForToolPayload(toolName, parsed, registry)
       return JSON.stringify({
         ...parsed,
@@ -756,9 +763,9 @@ async function executeToolCalls(
     const readResults = await Promise.allSettled(
       regularReadCalls.map(async tc => {
         const cacheKey = buildToolCallKey(tc.name, tc.args)
-        const cached = qualifyTool(tc.name, currentToolEligibilityContext(userIntent)) === 'available'
-          ? readResultCache?.get(cacheKey) : undefined
-        if (cached) {
+        const available = qualifyTool(tc.name, currentToolEligibilityContext(userIntent)) === 'available'
+        const cached = available ? readResultCache?.get(cacheKey) : undefined
+        if (cached && (tc.name !== 'read_context_file' || await contextFileVersionMatches(tc.args.path, tc.args.mode, tc.args.version)) && !signal?.aborted) {
           const reused = await cached
           return {
             name: tc.name,
@@ -893,6 +900,8 @@ async function runAgentInternal({
   candidateToolNames,
   hasPrefetchedMemoryLookup = false,
   prefetchedMemory,
+  hasFileReadingEvidence,
+  preferFileEvidence,
   signal,
   temperature,
   onStep,
@@ -926,7 +935,11 @@ async function runAgentInternal({
     hasRecentEdit: hasRecentEditContext,
     hasOpenFile: hasCurrentEditTarget,
     hasSelection: Boolean(getAgentScopeContext()?.contextTags.some((tag) => tag.type === 'selection')),
-    hasContextTags: currentEditTargetCount > 0,
+    hasContextTags: Boolean(getAgentScopeContext()?.contextTags.some((tag) =>
+      (tag.type === 'file' && Boolean(tag.filePath))
+      || (tag.type === 'folder' && Boolean(tag.folderPath))
+      || (tag.type === 'selection' && Boolean(tag.filePath))
+    )),
   })
 
   // 意图检测 — 优先使用统一路由决策
@@ -955,9 +968,9 @@ async function runAgentInternal({
 
   // 构建候选工具 — 优先使用统一路由决策
   const selectedTools = rd
-    ? rd.candidateTools
+    ? normalizeAgentToolNames(rd.candidateTools)
     : (candidateToolNames && candidateToolNames.length > 0
-      ? [...candidateToolNames] as AgentToolName[]
+      ? normalizeAgentToolNames(candidateToolNames)
       : buildCandidateTools(detectIntentScores(userIntent, fallbackAppContext()).candidates))
 
   // 工具列表调整（rd 已包含调整，回退时需手动调整）
@@ -979,7 +992,7 @@ async function runAgentInternal({
 
   const eligibilityContext = currentToolEligibilityContext(userIntent)
   const coreFallback = qualifyAgentCoreReadTools(rd, userIntent, eligibilityContext)
-  const qualified = qualifyCandidates([...selectedTools, ...coreFallback], eligibilityContext)
+  const qualified = qualifyCandidates([...selectedTools, ...coreFallback].filter(name => !preferFileEvidence || name !== 'search_knowledge'), eligibilityContext)
   const candidateTools = qualified.available
   const needsInput = [...new Set([...(rd?.needsInputTools || []), ...qualified.needsInput])]
   const hasBlockedTools = Boolean(rd?.blockedTools?.length || qualified.blocked.length)
@@ -1043,6 +1056,30 @@ async function runAgentInternal({
   const requiresKnowledgeSearch = requiredReadCapabilities.includes('knowledge') && Boolean(rd?.ruleScores?.some(score =>
     score.capability === 'knowledge' && score.signals.includes('classifier:knowledge_lookup')))
   const countsAsReadEvidence = (name: string) => !requiresKnowledgeSearch || name !== 'list_database_contents'
+  const hasReadEvidence = (name: string, result: string) => {
+    if (name !== 'read_context_file') return true
+    try {
+      const value: unknown = JSON.parse(result)
+      return isPlainObject(value)
+        && (value.mode === 'section' || value.mode === 'range' || value.mode === 'full')
+        && typeof value.content === 'string'
+        && typeof value.version === 'string'
+        && typeof value.startOffset === 'number'
+        && typeof value.endOffset === 'number'
+        && (value.endOffset > value.startOffset
+          || (value.mode === 'full' && value.startOffset === 0 && value.endOffset === 0 && value.totalLength === 0))
+        && value.content.length === value.endOffset - value.startOffset
+        && typeof value.totalLength === 'number'
+        && value.endOffset <= value.totalLength
+        && isPlainObject(value.source)
+        && value.source.mode === value.mode
+        && typeof value.source.filePath === 'string'
+        && value.source.version === value.version
+        && value.source.startOffset === value.startOffset
+        && value.source.endOffset === value.endOffset
+        && value.source.totalLength === value.totalLength
+    } catch { return false }
+  }
   const unmetReadCapabilities = () => checkRequiredCapabilities(requiredReadCapabilities, successfulReadToolNames.filter(countsAsReadEvidence))
   let readRepairAttempted = false
   const selectionContextReadLevels = new Map<string, 1 | 2>()
@@ -1061,12 +1098,22 @@ async function runAgentInternal({
     sourceRegistry,
     ...(artifactReferences.length ? { artifactReferences } : {}),
   })
-  const incompleteReadResult = (): AgentResult => ({
-    answer: needsInput.length
-      ? '本轮缺少已授权的文件或选区，无法完成所需读取。请添加目标文件或选区后重试。'
-      : '本轮未能完成所需的检索或读取，无法根据资料回答。请检查工具配置或授权后重试。',
-    steps, toolCalls, reason: 'error', ...sourceMetadata(),
-  })
+  const incompleteReadResult = (): AgentResult => {
+    const scope = getAgentScopeContext()
+    const fileTags = scope?.contextTags.filter(tag => tag.type === 'file' && Boolean(tag.filePath)) || []
+    const hasAmbiguousFileScope = fileTags.length !== 1
+      || Boolean(scope?.contextTags.some(tag => tag.type === 'folder' || tag.type === 'selection'))
+    const needsSpecificFile = requiredReadCapabilities.includes('file_read')
+      && !scope?.fullReadSelectionPath && hasAmbiguousFileScope
+    return {
+      answer: needsInput.length
+        ? '本轮缺少已授权的文件或选区，无法完成所需读取。请添加目标文件或选区后重试。'
+        : needsSpecificFile
+          ? '本轮文件读取尚未确定唯一的具体 Markdown 文件。文件夹标签只限定读取边界，不会自动列出或选择文件；请明确指出要读取的文件后重试。'
+          : '本轮未能完成所需的检索或读取，无法根据资料回答。请检查工具配置或授权后重试。',
+      steps, toolCalls, reason: 'error', ...sourceMetadata(),
+    }
+  }
   const rememberArtifactReferences = (name: string, result: string) => {
     const next = extractReadingArtifactReferences(name, result)
     if (next.length) artifactReferences = mergeReadingArtifactReferences(artifactReferences, next)
@@ -1091,6 +1138,7 @@ async function runAgentInternal({
     calledToolNames.push('search_memory')
   }
   if (prefetchedMemory) successfulReadToolNames.push('search_memory')
+  if (isFileSummary && hasFileReadingEvidence) successfulReadToolNames.push('read_context_file')
 
   const pushStep = (step: AgentStep) => {
     steps.push(step)
@@ -1192,6 +1240,8 @@ async function runAgentInternal({
     }
 
     return withContextOverflowRecovery(messages, send, {
+      contextWindow: client.contextWindow,
+      tools: llmTools,
       isCancelled: () => Boolean(signal?.aborted) || remainingDeadlineMs() <= 0,
       onRetry: (reduced) => {
         messages = reduced
@@ -1217,9 +1267,17 @@ async function runAgentInternal({
       : retrievalRepairTools
 
     const scopeContext = getAgentScopeContext()
-    const scopeFilePath = scopeContext?.contextTags.find(
-      (tag) => (tag.type === 'file' || tag.type === 'selection') && typeof tag.filePath === 'string'
-    )?.filePath
+    const fileTags = scopeContext?.contextTags.filter(
+      (tag) => tag.type === 'file' && typeof tag.filePath === 'string'
+    ) || []
+    const hasOtherFileScopes = Boolean(scopeContext?.contextTags.some(tag => tag.type === 'folder' || tag.type === 'selection'))
+    const explicitSelectionPath = scopeContext?.fullReadSelectionPath
+      && isExplicitFullFileReadIntent(userIntent)
+      && !isDocumentRewrite
+      ? scopeContext.fullReadSelectionPath
+      : undefined
+    const scopeFilePath = explicitSelectionPath
+      || (fileTags.length === 1 && !hasOtherFileScopes ? fileTags[0].filePath : undefined)
     const selectionTargets = scopeContext?.editTargets?.filter((target) => target.type === 'selection') || []
     const scopeSelectionTargetId = selectionTargets.length === 1 ? selectionTargets[0].id : undefined
     const runnableRepairTools = prioritizedRepairTools.filter((name) => (
@@ -1243,8 +1301,11 @@ async function runAgentInternal({
         name,
         args: name === 'search_memory' ? { query: userIntent, topK: 5 }
           : name === 'search_knowledge' ? { query: userIntent, topK: (isLocalResearch || isWebComparison) ? 12 : 8 }
-          : name === 'read_selection_context' ? { targetId: scopeSelectionTargetId }
-          : name === 'read_context_file' ? { path: scopeFilePath, maxLength: 12000 }
+          : name === 'read_selection_context' ? {
+            targetId: scopeSelectionTargetId,
+            ...(rd?.readingScope === 'section' ? { direction: 'after' } : {}),
+          }
+          : name === 'read_context_file' ? { path: scopeFilePath, mode: 'full' }
           : name === 'get_current_time' ? {}
           : { query: userIntent },
       })),
@@ -1261,7 +1322,7 @@ async function runAgentInternal({
 
     for (const { name, result, rawResult, executed, status } of repairResults) {
       rememberArtifactReferences(name, rawResult || result)
-      if (status === 'success' && isReadTool(name)) successfulReadToolNames.push(name)
+      if (status === 'success' && isReadTool(name) && hasReadEvidence(name, result)) successfulReadToolNames.push(name)
       if (executed !== false) {
         calledToolNames.push(name)
         toolCalls++
@@ -1308,6 +1369,7 @@ async function runAgentInternal({
           toolChoice: 'none',
         })
       }, {
+        contextWindow: client.contextWindow,
         isCancelled: () => Boolean(signal?.aborted) || remainingDeadlineMs() <= 0,
         onRetry: (reduced) => { messages = reduced },
       })
@@ -1483,6 +1545,7 @@ async function runAgentInternal({
 
     if (parsedToolCalls.some(({ name }) => (
       name === 'read_context_file'
+      || name === 'read_attachment'
       || name === 'read_selection_context'
       || name === 'replace_current_tab_text'
     ))) {
@@ -1505,7 +1568,7 @@ async function runAgentInternal({
     // 记录调用的工具
     for (const toolResult of toolResults) {
       const { name } = toolResult
-      if (toolResult.status === 'success' && isReadTool(name)) successfulReadToolNames.push(name)
+      if (toolResult.status === 'success' && isReadTool(name) && hasReadEvidence(name, toolResult.result)) successfulReadToolNames.push(name)
       const executed = toolResult.executed !== false
       if (executed) {
         calledToolNames.push(name)
@@ -1546,10 +1609,11 @@ async function runAgentInternal({
     }
 
     // 添加工具结果到消息
-    for (const { name, result, rawResult, executed, reused } of toolResults) {
+    for (const { name, result, rawResult, executed, reused, status } of toolResults) {
       rememberArtifactReferences(name, rawResult || result)
       pushStep({
         type: 'observation',
+        reused,
         content: result,
         toolName: name,
         timestamp: Date.now(),
@@ -1563,10 +1627,12 @@ async function runAgentInternal({
         messages.push({ role: 'tool', tool_call_id: nativeResultIds.get(name)!.shift()!, content: visibleModelResult })
         continue
       }
-      messages.push({
+      const callMessage: ModelMessage = {
         role: 'assistant',
         content: reused ? `复用本轮工具结果: ${name}` : executed === false ? `未执行工具: ${name}` : `调用工具: ${name}`,
-      })
+      }
+      if (status === 'success' && isReadTool(name)) markCompactableReadGroup(callMessage, name)
+      messages.push(callMessage)
       messages.push({
         role: 'user',
         content: `工具返回结果：\n${visibleModelResult}\n\n请根据以上信息继续思考或给出最终答案。`,

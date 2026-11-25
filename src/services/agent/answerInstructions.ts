@@ -29,7 +29,7 @@ export const WEB_COMPARISON_ANSWER_PROMPT = `本轮是"Web + 本地资料对照"
 - 如果 Web 搜索关闭、未配置、失败或为空，降级为本地研究回答，并明确说明未完成外部对照。
 - 多个来源冲突或覆盖不完整时，只能说明冲突、缺口和可推断范围，不能强行下结论。`
 
-export const FILE_SUMMARY_ANSWER_PROMPT = `本轮是单文件总结。必须优先基于 read_context_file 返回的已授权文件内容回答；只有文件读取失败或内容不足时，才可用 search_knowledge 片段补充，并明确标注范围。
+export const FILE_SUMMARY_ANSWER_PROMPT = `本轮是单文件总结。优先使用本轮文件标签已提供的原文或章节摘录，按标记说明实际覆盖范围。缺少文件证据时读取已授权文件。只有文件读取失败或内容不足时，才可用 search_knowledge 片段补充，并明确标注范围。
 
 回答必须是结构化文件总结，不能只输出泛泛一段话。先判断文档类型，并采用对应结构：
 - 学习笔记：核心概念、重点、易错点、复习问题
@@ -42,7 +42,7 @@ export const FILE_SUMMARY_ANSWER_PROMPT = `本轮是单文件总结。必须优�
 2. 信息缺口：内容不足、读取失败、截断、缺少负责人/接口/结论等都要明确说明。
 3. 后续操作建议：只给可追问或可继续阅读的建议，不要自动写回文档、保存记忆或更新知识库。
 
-如果 read_context_file 返回内容被截断，不得声称已覆盖全文；必须说明“当前总结基于已读取范围”。`
+只有 full 模式在同一路径、同一版本下从 UTF-16 偏移 0 连续读到 totalLength，且最后一页 nextOffset=null，才算覆盖全文；本轮标签上下文明示【全文原文覆盖】且文本未截断时也可视为完整。source.truncated 描述单页是否只含文件一部分；单页为 true 不代表累计分页仍不完整。存在缺页、版本不一致、只读 section/range 或 nextOffset 仍有值时，不得声称已覆盖全文，必须说明“当前总结基于已读取范围”。`
 
 export const SECTION_READING_ANSWER_PROMPT = `本轮要求阅读当前标题对应的章节。必须调用 read_selection_context，并以 Markdown heading/source offset 确定范围；优先使用 direction=after 的 Level 1，只有信息不足时才读取 Level 2。
 

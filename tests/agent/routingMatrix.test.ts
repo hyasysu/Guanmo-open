@@ -35,6 +35,30 @@ import {
 import { makeRoutingDecision } from '@/services/agent/routingService'
 import type { RoutingReasonCode } from '@/services/agent/types'
 
+describe('解释性追问', () => {
+  it('不把表达式变化误认为文档修改', () => {
+    const query = '为什么在前面加个“+”就能把字符相加改为数字相加'
+    const decision = makeRoutingDecision(query, {}, {})
+    expect(decision.isDocumentRewrite).toBe(false)
+    expect(decision.candidateTools).not.toContain('replace_current_tab_text')
+    expect(isDocumentRewriteIntent('请把这段改为数字相加')).toBe(true)
+    expect(isDocumentRewriteIntent('为什么这样不对？请把这段改为正确的写法')).toBe(true)
+  })
+})
+
+describe('附件与知识库版本对照', () => {
+  it.each([
+    '比较本轮附件的最后一章第 7 行与知识库中同一文件同一行的索引版本。分别列出两个校验码，明确哪个是当前未保存版本，哪个是索引旧版本；只给知识库证据加对应来源引用。',
+    '请先检索本地知识库里的匿名验收.md，找出索引里的末章校验码并引用来源；然后与本轮附件里的末章校验码对照。如果不同，请分别标明索引和附件的值。',
+  ])('保留本地知识库检索，避免将版本比较路由到联网：%s', (query) => {
+    const decision = makeRoutingDecision(query, { hasContextTags: true, hasOpenFile: true }, { contextTagCount: 1 })
+    expect(decision.isWebComparison).toBe(false)
+    expect(decision.required).not.toContain('web')
+    expect(decision.required).toContain('knowledge')
+    expect(decision.candidateTools).toContain('search_knowledge')
+  })
+})
+
 // --- 案例类型 ---
 
 interface RoutingCase {
@@ -1089,12 +1113,47 @@ describe('classifySelectionRequest', () => {
     expect(classifySelectionRequest('解释这段代码', selectionContext)).toBe('fast')
   })
 
-  it('选区为什么返回 context', () => {
-    expect(classifySelectionRequest('为什么这样写', selectionContext)).toBe('context')
+  it('选区为什么返回 fast', () => {
+    expect(classifySelectionRequest('为什么这样写', selectionContext)).toBe('fast')
+  })
+
+  it.each(['时间复杂度怎么算', '时间复杂度怎么看，关键在于for循环里面，实际上遍历了2次，是不是复杂度为2n也就是n'])('选区问题直接回答：%s', (query) => {
+    const decision = makeRoutingDecision(query, selectionContext)
+    expect(decision.mode).toBe('direct')
+    expect(decision.required).not.toContain('selection_context')
+    expect(decision.candidateTools).not.toContain('read_selection_context')
   })
 
   it('选区对比前后文需要上下文', () => {
     expect(classifySelectionRequest('对比一下前后文', selectionContext)).toBe('context')
+  })
+
+  it.each(['这里的上下文是什么意思', '当前章节是什么意思', '解释这个标题', '优化这段代码的逻辑',
+    '分析这段代码里的上下文对象', '不用结合前后文，只解释选中的代码'])('仅提及关键词时读取为候选：%s', (query) => {
+    const decision = makeRoutingDecision(query, selectionContext)
+    expect(decision.candidateTools).toContain('read_selection_context')
+    expect(decision.required).not.toContain('selection_context')
+    expect(decision.readingScope).not.toBe('section')
+  })
+
+  it.each(['结合前后文检索知识库相关内容', '总结当前章节', '查看附近内容',
+    '阅读上文并解释这段话是什么意思'])('明确读取仍为必需：%s', (query) => {
+    const decision = makeRoutingDecision(query, selectionContext)
+    expect(decision.required).toContain('selection_context')
+  })
+
+  it.each(['总结这个标题对应的正文内容', '阅读当前章节并解释术语含义'])('明确读取章节时限制在章节内：%s', (query) => {
+    const decision = makeRoutingDecision(query, selectionContext)
+    expect(decision.readingScope).toBe('section')
+    expect(decision.required).toContain('selection_context')
+    expect(decision.candidateTools).not.toContain('read_context_file')
+    expect(decision.required).not.toContain('file_read')
+  })
+
+  it('明确要求上文仍读取选区上下文', () => {
+    const decision = makeRoutingDecision('结合上文解释', selectionContext)
+    expect(decision.required).toContain('selection_context')
+    expect(decision.candidateTools).toContain('read_selection_context')
   })
 
   it('选区搜索返回 explicit_lookup', () => {
@@ -1113,9 +1172,8 @@ describe('classifySelectionRequest', () => {
     expect(decision.candidateTools).not.toContain('read_selection_context')
   })
 
-  it('普通问题（含"怎么"）返回 context', () => {
-    // "怎么" 匹配 SELECTION_CONTEXT_RISK_PATTERN
-    expect(classifySelectionRequest('今天天气怎么样', selectionContext)).toBe('context')
+  it('普通问题（含"怎么"）返回 fast', () => {
+    expect(classifySelectionRequest('今天天气怎么样', selectionContext)).toBe('fast')
   })
 
   it('纯指代返回 none', () => {
@@ -1267,7 +1325,7 @@ describe('buildCandidateTools 工具映射', () => {
     }
   })
 
-  it('file_read 映射到 read_context_file', () => {
+  it('file_read 映射到文件和附件读取工具', () => {
     expect(buildCandidateTools(['file_read'])).toEqual(['read_context_file'])
   })
 

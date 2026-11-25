@@ -25,7 +25,7 @@ interface FileTreeProps {
   nodes: FileNode[]
   onOpenFile?: (path: string) => void
   workspacePath?: string | null
-  onRefreshWorkspace?: () => void
+  onRefreshWorkspace?: (recoverRenames?: boolean) => void
   onCloseWorkspace?: () => void
   collapseAllSignal?: number
   expandAllSignal?: number
@@ -220,7 +220,7 @@ export const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(function FileT
           <ContextMenuItem onClick={() => startCreate('folder')}>新建文件夹</ContextMenuItem>
           <ContextMenuSeparator />
           <ContextMenuGroupTitle>工作区</ContextMenuGroupTitle>
-          <ContextMenuItem onClick={() => { onRefreshWorkspace?.(); setContextMenu(null) }}>刷新工作区</ContextMenuItem>
+          <ContextMenuItem onClick={() => { onRefreshWorkspace?.(true); setContextMenu(null) }}>刷新工作区</ContextMenuItem>
           {onCloseWorkspace && (
             <ContextMenuItem onClick={() => { onCloseWorkspace(); setContextMenu(null) }}>关闭工作区</ContextMenuItem>
           )}

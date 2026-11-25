@@ -41,6 +41,24 @@ export const CAPABILITY_TOOLS: Readonly<Record<Capability, readonly AgentToolNam
   time: ['get_current_time'],
 }
 
+const CURRENT_TOOL_NAMES = new Set<AgentToolName>([
+  ...Object.values(CAPABILITY_TOOLS).flat(),
+  'save_memory',
+])
+
+/** Normalize tool names stored by older in-memory Agent tasks before requalification. */
+export function normalizeAgentToolName(name: string): AgentToolName | undefined {
+  const normalized = name === 'read_attachment' ? 'read_context_file' : name
+  return CURRENT_TOOL_NAMES.has(normalized as AgentToolName) ? normalized as AgentToolName : undefined
+}
+
+export function normalizeAgentToolNames(names: readonly string[]): AgentToolName[] {
+  return Array.from(new Set(names.flatMap((name) => {
+    const normalized = normalizeAgentToolName(name)
+    return normalized ? [normalized] : []
+  })))
+}
+
 // 写入类工具（需要确认）
 const WRITE_TOOLS: AgentToolName[] = [
   'replace_current_tab_text',

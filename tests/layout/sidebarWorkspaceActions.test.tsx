@@ -9,6 +9,7 @@ const workspaceTree = vi.hoisted(() => ({
   workspaceRoots: [{ id: 'root-a', path: 'C:\\workspace', name: 'workspace' }],
   workspaceTrees: {
     'root-a': {
+      path: 'C:\\workspace',
       nodes: [],
       hiddenCount: 0,
       loading: false,
@@ -53,7 +54,10 @@ describe('Sidebar workspace actions', () => {
     expect(screen.getByRole('button', { name: '索引 workspace' }).querySelector('svg')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '展开所有文件夹 workspace' }).querySelector('svg')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '折叠所有文件夹 workspace' }).querySelector('svg')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '刷新 workspace' }).querySelector('svg')).toBeInTheDocument()
+    const refresh = screen.getByRole('button', { name: '刷新 workspace' })
+    expect(refresh.querySelector('svg')).toBeInTheDocument()
+    fireEvent.click(refresh)
+    expect(workspaceTree.refreshWorkspaceRoot).toHaveBeenCalledWith('root-a', true)
     expect(screen.getByRole('button', { name: '移除工作区 workspace' }).querySelector('svg')).toBeInTheDocument()
     expect(globalStyles).toMatch(/@container workspace-roots \(max-width: 320px\)[\s\S]*?\.gm-workspace-root-name \{[\s\S]*?white-space: normal;/)
     expect(globalStyles).toMatch(/\.gm-workspace-root-header \{[\s\S]*?flex-direction: column;[\s\S]*?align-items: flex-start;/)

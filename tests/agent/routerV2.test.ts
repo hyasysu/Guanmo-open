@@ -3,9 +3,10 @@ import { makeRoutingDecision } from '@/services/agent/routingService'
 import { DEFAULT_ROUTER_CONFIG, resolveRouterConfig } from '@/services/agent/routerConfig'
 import { applySemanticRoute, parseSemanticRoute, resolveSemanticRouting, semanticRoutingTriggers } from '@/services/agent/semanticRouter'
 import { CAPABILITY_TOOLS, isWriteTool } from '@/services/agent/toolSelector'
-import { registerTool } from '@/services/agent/toolRegistry'
+import { getTool, getToolsForLLM, registerTool } from '@/services/agent/toolRegistry'
 import { qualifyCandidates, qualifyExternalTool, qualifyTool, type ToolEligibilityContext } from '@/services/agent/toolEligibility'
 import { getRoutingMetrics, recordRoutingMetric, summarizeRoutingEvaluation } from '@/services/agent/routingDiagnostics'
+import { getDirectChatMetrics, recordDirectChatMetric } from '@/services/agent/directChat'
 
 const config = resolveRouterConfig()
 const qualifyContext: ToolEligibilityContext = {
@@ -26,6 +27,50 @@ beforeAll(() => {
 afterEach(() => vi.useRealTimers())
 
 describe('Router V2 uncertainty gate', () => {
+  it('routes attachment requests to Agent independently of semantic classification', () => {
+    const context = { hasFileAttachment: true, hasOpenFile: true, hasContextTags: true, fileEvidenceComplete: false }
+    const decision = makeRoutingDecision('其中是什么意思？', context)
+    expect(decision.mode).toBe('agent')
+    expect(decision.candidateTools).toContain('read_context_file')
+    expect(semanticRoutingTriggers('其中是什么意思？', decision, context, config)).not.toContain('implicit_attachment')
+    const selectedFile = applySemanticRoute(decision, { intent: 'tools', toolCategories: ['file_read'], needsMemory: false, confidence: 0.8 })
+    expect(selectedFile.candidateTools).toContain('read_context_file')
+    expect(semanticRoutingTriggers('其中是什么意思？', decision, { ...context, fileEvidenceComplete: true }, config)).not.toContain('implicit_attachment')
+    expect(qualifyTool('read_context_file', { ...qualifyContext, hasReadableContext: false })).toBe('needs_input')
+    expect(qualifyTool('read_context_file', { ...qualifyContext, hasReadableContext: true })).toBe('available')
+    expect(qualifyTool('read_context_file', { ...qualifyContext, hasReadableContext: true, readAllowed: false })).toBe('blocked')
+    expect(makeRoutingDecision('你好', {}).candidateTools).not.toContain('read_context_file')
+    expect(getTool('read_attachment')).toBeUndefined()
+    expect(getToolsForLLM(decision.candidateTools).filter(tool => tool.function.name.includes('read_context_file'))).toHaveLength(1)
+  })
+  it('routes a folder tag to the one file reader without requiring an automatic read', () => {
+    const context = { hasFolderAttachment: true, hasOpenFile: false, hasContextTags: true }
+    const decision = makeRoutingDecision('其中是什么意思？', context)
+    expect(decision.mode).toBe('agent')
+    expect(decision.candidateTools.filter(name => name === 'read_context_file')).toHaveLength(1)
+    expect(decision.required).not.toContain('file_read')
+    expect(decision.reasonCodes).toContain('attachment_folder')
+  })
+  it('requires a full read for selection context only after an explicit whole-file request', () => {
+    const selection = { hasSelection: true, hasContextTags: true }
+    expect(makeRoutingDecision('解释这段选区', selection).candidateTools).not.toContain('read_context_file')
+    const fullRead = makeRoutingDecision('请阅读全文并总结这段选区所在文件', selection)
+    expect(fullRead.candidateTools.filter(name => name === 'read_context_file')).toHaveLength(1)
+    expect(fullRead.required).toContain('file_read')
+    expect(fullRead.reasonCodes).toContain('selection_full_file_read')
+  })
+  it('does not classify a mixed selection as an implicit file attachment request', () => {
+    const context = { hasFileAttachment: true, hasOpenFile: true, hasContextTags: true, hasSelection: true, fileEvidenceComplete: false }
+    const decision = makeRoutingDecision('其中是什么意思？', context)
+    expect(semanticRoutingTriggers('其中是什么意思？', decision, context, config)).not.toContain('implicit_attachment')
+  })
+  it('routes complete attachment evidence while preserving explicit library lookup', () => {
+    const context = { hasFileAttachment: true, hasOpenFile: true, hasContextTags: true, fileEvidenceComplete: true }
+    expect(makeRoutingDecision('总结这个文件', context).mode).toBe('agent')
+    const library = makeRoutingDecision('搜索知识库并对照这个文件', context)
+    expect(library.mode).toBe('agent')
+    expect(library.candidateTools).toContain('search_knowledge')
+  })
   it.each(['你好', '什么是闭包？', '什么是记忆？', '解释一下证据的出处', '写一首春天的诗'])('does not send ordinary QA to a classifier: %s', query => {
     expect(semanticRoutingTriggers(query, makeRoutingDecision(query, {}), {}, config)).toEqual([])
   })
@@ -64,11 +109,29 @@ describe('Router V2 uncertainty gate', () => {
   it('protects translation-only selection and manual requests', () => {
     const query = '翻译这段文本'
     expect(semanticRoutingTriggers(query, makeRoutingDecision(query, { hasSelection: true }), { hasSelection: true }, config)).toEqual([])
+    const translation = makeRoutingDecision(query, { hasSelection: true, hasFileAttachment: true })
+    expect(translation.mode).toBe('direct')
+    expect(translation.candidateTools).not.toContain('read_context_file')
     expect(semanticRoutingTriggers('这个说法靠谱吗？', makeRoutingDecision('这个说法靠谱吗？', {}, { forceAgent: true }), {}, config)).toEqual([])
   })
 })
 
 describe('One semantic result, no rule competition', () => {
+  it('retains the attachment rule when the semantic result is no-tool', async () => {
+    const context = { hasFileAttachment: true, hasOpenFile: true, hasContextTags: true, fileEvidenceComplete: false }
+    const rules = makeRoutingDecision('其中是什么意思？', context)
+    const result = await resolveSemanticRouting({ query: '其中是什么意思？', original: rules, context, config,
+      chat: vi.fn().mockResolvedValue(response({ intent: 'no_tool', toolCategories: [], needsMemory: false, confidence: 0.8 })) })
+    expect(result).toMatchObject({ status: 'no_tool', decision: { mode: 'agent', candidateTools: ['read_context_file'] } })
+  })
+  it('preserves the attachment rule decision when semantic routing times out', async () => {
+    vi.useFakeTimers()
+    const context = { hasFileAttachment: true, hasOpenFile: true, hasContextTags: true, fileEvidenceComplete: false }
+    const rules = makeRoutingDecision('其中是什么意思？', context)
+    const pending = resolveSemanticRouting({ query: '其中是什么意思？', original: rules, context, config, chat: () => new Promise(() => {}) })
+    await vi.advanceTimersByTimeAsync(config.timeoutMs)
+    expect(await pending).toEqual({ decision: rules, status: 'timeout' })
+  })
   it('adopts selected categories directly, ignores self-reported confidence as authority', async () => {
     const rules = { ...original(), candidates: ['web' as const], required: ['web' as const], candidateTools: ['web_search' as const] }
     const chat = vi.fn().mockResolvedValue(response({ ...selected, confidence: 0.01 }))
@@ -198,6 +261,20 @@ describe('Independent qualification', () => {
 })
 
 describe('Compatibility and anonymous diagnostics', () => {
+  it('does not record diagnostics in production', () => {
+    const routingBefore = getRoutingMetrics().length
+    const chatBefore = getDirectChatMetrics().length
+    vi.stubEnv('DEV', false)
+    try {
+      recordRoutingMetric({ source: 'rules', mode: 'direct', durationMs: 1, candidateCount: 0 })
+      recordDirectChatMetric({ durationMs: 1, schemaEstimatedTokens: 0, modelRequests: 0, executedTools: 0,
+        reusedTools: 0, failedTools: 0, deniedTools: 0, toolDurationMs: 0, fallback: false, status: 'completed' })
+      expect(getRoutingMetrics()).toHaveLength(routingBefore)
+      expect(getDirectChatMetrics()).toHaveLength(chatBefore)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
   it('normalizes old or malformed settings without clearing them', () => {
     expect(resolveRouterConfig()).toEqual(DEFAULT_ROUTER_CONFIG)
     expect(resolveRouterConfig({ timeoutMs: NaN, conflictMargin: 50, enabled: false })).toMatchObject({ timeoutMs: 1200, conflictMargin: 3, enabled: false })

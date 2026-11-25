@@ -1,11 +1,13 @@
 import { ArtifactFilterMenu } from './ArtifactFilterMenu'
-import { ChevronDown, ChevronLeft, ChevronRight, ExternalLink, FileText, Filter } from 'lucide-react'
+import { ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CircleMinus, ExternalLink, Files, FileText, Filter, FolderOpen, Link2, X } from 'lucide-react'
+import { Button } from 'animal-island-ui'
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefCallback } from 'react'
+import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { fileExists } from '@/hooks/useTauri'
-import type { ReadingArtifact, SourceAnchorStatus } from '@/services/database/readingArtifacts'
+import { fileExists, inspectWorkspaceRelinkCandidate, openFileDialog, searchRelinkCandidates } from '@/hooks/useTauri'
+import { getReadingArtifactRelinkProjection, type ReadingArtifact, type SourceAnchorStatus } from '@/services/database/readingArtifacts'
 import {
   loadReadingArtifactCenterItemsPage,
   loadReadingArtifactDocumentSummariesPage,
@@ -23,6 +25,12 @@ import {
   listRecentArtifacts,
   listArtifactDocuments,
   listArtifactsByDocument,
+  prepareReadingRelink,
+  commitReadingRelink,
+  prepareReadingRelinkBatch,
+  commitReadingRelinkBatch,
+  type PreparedReadingRelinkGroup,
+  type PreparedReadingRelink,
   type ReadingArtifactDocumentRef,
   type ReadingArtifactLocation,
   type ReadingArtifactItem,
@@ -30,10 +38,11 @@ import {
 } from '@/services/readingArtifactCenter'
 import { navigateToReadingMark } from '@/services/readingMarkNavigation'
 import { resolveReadingMarkAnchor, type ReadingMarkColor } from '@/services/readingMarks'
-import { normalizeFilePath } from '@/services/pathIdentity'
+import { isSameFilePath, normalizeFilePath } from '@/services/pathIdentity'
 import { useAppStore } from '@/stores/appStore'
 import { useReadingArtifactsStore } from '@/stores/readingArtifactsStore'
 import { useReadingMarksStore } from '@/stores/readingMarksStore'
+import { useEditorStore } from '@/stores/editorStore'
 import { MORPHING_MOTION_TOKENS } from '@/components/common/useMorphingMotion'
 import { ArtifactCategoryLabels, ArtifactOrganizationActions, ArtifactOrganizationToolbar, useArtifactOrganization } from './ArtifactOrganizationControls'
 import type { ArtifactOrganizationFilter } from '@/services/database/artifactOrganization'
@@ -206,8 +215,10 @@ export function ReadingArtifactCenter({
   const updateMark = useReadingMarksStore((state) => state.update)
   const removeMark = useReadingMarksStore((state) => state.remove)
   const marksRevision = useReadingMarksStore((state) => state.dataRevision)
+  const applyMarkRelink = useReadingMarksStore((state) => state.applyRelink)
   const deleteAiArtifact = useReadingArtifactsStore((state) => state.deleteArtifact)
   const artifactsRevision = useReadingArtifactsStore((state) => state.dataRevision)
+  const applyAiRelink = useReadingArtifactsStore((state) => state.applyRelink)
   const anchorStatuses = useReadingArtifactsStore((state) => state.anchorStatuses)
   const checkAiAnchor = useReadingArtifactsStore((state) => state.checkAnchor)
   const [view, setView] = useState<CenterView>('recent')
@@ -226,6 +237,22 @@ export function ReadingArtifactCenter({
     version: number
   }>({ items: [], filter: 'all', sort: 'source', pending: false, version: 0 })
   const [availability, setAvailability] = useState<Record<string, DocumentAvailability>>({})
+  const [relink, setRelink] = useState<{ item: ReadingArtifactItem; ref: ReadingArtifactDocumentRef; location?: ReadingArtifactLocation; prepared?: PreparedReadingRelink; batch?: PreparedReadingRelinkGroup[]; selected?: string[]; searchRootId?: string; searchResults?: Awaited<ReturnType<typeof searchRelinkCandidates>>; busy: boolean; error?: string } | null>(null)
+  const [relinkClosing, setRelinkClosing] = useState(false)
+  const relinkSequence = useRef(0)
+  const relinkSearchController = useRef<AbortController | null>(null)
+  const relinkCloseTimer = useRef<number | null>(null)
+  const relinkReturnFocus = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    if (!active) { relinkSequence.current += 1; relinkSearchController.current?.abort(); relinkSearchController.current = null; setRelink(null); setRelinkClosing(false) }
+    return () => {
+      relinkSequence.current += 1
+      relinkSearchController.current?.abort()
+      relinkSearchController.current = null
+      if (relinkCloseTimer.current !== null) window.clearTimeout(relinkCloseTimer.current)
+      relinkCloseTimer.current = null
+    }
+  }, [active])
   const [documentModel, setDocumentModel] = useState<MarkdownPreviewModel | null>(null)
   const [loadedItems, setLoadedItems] = useState<ReadingArtifactItem[]>([])
   const [loadedAiArtifacts, setLoadedAiArtifacts] = useState<ReadingArtifact[]>([])
@@ -467,7 +494,7 @@ export function ReadingArtifactCenter({
 
   useEffect(() => {
     for (const artifact of loadedAiArtifacts) {
-      if (artifact.source?.filePath && !anchorStatuses[artifact.id]) void checkAiAnchor(artifact)
+      if (artifact.source?.filePath && !getReadingArtifactRelinkProjection(artifact) && !anchorStatuses[artifact.id]) void checkAiAnchor(artifact)
     }
   }, [anchorStatuses, checkAiAnchor, loadedAiArtifacts])
 
@@ -645,6 +672,161 @@ export function ReadingArtifactCenter({
       toast.error(describeFileOperationError(error, '定位批注失败'))
     }
   }, [])
+  const beginRelink = useCallback((item: ReadingArtifactItem, ref: ReadingArtifactDocumentRef, location?: ReadingArtifactLocation) => {
+    relinkSearchController.current?.abort()
+    relinkSearchController.current = null
+    relinkSequence.current += 1
+    if (relinkCloseTimer.current !== null) window.clearTimeout(relinkCloseTimer.current)
+    relinkCloseTimer.current = null
+    relinkReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setRelinkClosing(false)
+    setRelink({ item, ref, location, searchRootId: ref.workspaceId, busy: false })
+  }, [workspaceRoots])
+  const closeRelink = useCallback(() => {
+    relinkSearchController.current?.abort()
+    relinkSearchController.current = null
+    relinkSequence.current += 1
+    if (relinkCloseTimer.current !== null) window.clearTimeout(relinkCloseTimer.current)
+    const finish = () => {
+      setRelink(null)
+      setRelinkClosing(false)
+      relinkCloseTimer.current = null
+      if (relinkReturnFocus.current?.isConnected) relinkReturnFocus.current.focus()
+    }
+    if (reducedMotion) finish()
+    else { setRelinkClosing(true); relinkCloseTimer.current = window.setTimeout(finish, 160) }
+  }, [reducedMotion])
+  const searchRelink = useCallback(async () => {
+    if (!relink || relink.busy || !relink.ref.contentHash || !/^[a-f\d]{64}$/i.test(relink.ref.contentHash)) return
+    const root = workspaceRoots.find((candidate) => candidate.id === relink.searchRootId)
+    if (!root) return
+    const sequence = ++relinkSequence.current
+    const controller = new AbortController()
+    relinkSearchController.current = controller
+    setRelink((current) => current ? { ...current, busy: true, searchResults: undefined, error: undefined } : current)
+    try {
+      const searchResults = await searchRelinkCandidates(root.path, relink.ref.contentHash, crypto.randomUUID(), controller.signal)
+      if (sequence === relinkSequence.current) setRelink((current) => current ? { ...current, searchResults, busy: false } : current)
+    } catch (error) {
+      if (sequence === relinkSequence.current && !controller.signal.aborted) setRelink((current) => current ? { ...current, busy: false, error: error instanceof Error ? error.message : String(error) } : current)
+    } finally {
+      if (relinkSearchController.current === controller) relinkSearchController.current = null
+      if (sequence === relinkSequence.current && controller.signal.aborted) setRelink((current) => current ? { ...current, busy: false } : current)
+    }
+  }, [relink, workspaceRoots])
+  const cancelRelinkSearch = useCallback(() => {
+    if (!relinkSearchController.current) return
+    relinkSequence.current += 1
+    relinkSearchController.current.abort()
+    relinkSearchController.current = null
+    setRelink((current) => current ? { ...current, busy: false } : current)
+  }, [])
+  const chooseRelinkSearchCandidate = useCallback(async (relativePath: string, expectedHash: string) => {
+    if (!relink || relink.busy || !relink.ref.filePath) return
+    const root = workspaceRoots.find((candidate) => candidate.id === relink.searchRootId)
+    if (!root) return
+    const sequence = ++relinkSequence.current
+    setRelink((current) => current ? { ...current, busy: true, error: undefined } : current)
+    try {
+      const candidate = await inspectWorkspaceRelinkCandidate(root.path, relativePath)
+      if (candidate.contentHash.toLocaleLowerCase() !== expectedHash.toLocaleLowerCase()) throw new Error('候选文件在搜索后已变化，请重新搜索')
+      const prepared = await prepareReadingRelink(relink.item, relink.ref.filePath, relink.location, candidate.displayPath)
+      if (sequence !== relinkSequence.current) return
+      if (prepared.candidate.contentHash.toLocaleLowerCase() !== expectedHash.toLocaleLowerCase()) throw new Error('候选文件在核验期间已变化，请重新搜索')
+      if (useEditorStore.getState().tabs.some((tab) => tab.modified && isSameFilePath(tab.filePath, prepared.candidate.displayPath))) throw new Error('目标文件有未保存的草稿，请先保存或处理草稿')
+      setRelink((current) => current ? { ...current, busy: false, prepared, searchResults: undefined } : current)
+    } catch (error) {
+      if (sequence === relinkSequence.current) setRelink((current) => current ? { ...current, busy: false, error: error instanceof Error ? error.message : String(error) } : current)
+    }
+  }, [relink, workspaceRoots])
+  useEffect(() => {
+    if (!relink) return
+    const previousOverflow = document.body.style.overflow
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !relink.busy && !relinkClosing) {
+        event.preventDefault()
+        event.stopPropagation()
+        closeRelink()
+      }
+    }
+    document.body.style.overflow = 'hidden'
+    document.addEventListener('keydown', handleEscape, true)
+    return () => { document.body.style.overflow = previousOverflow; document.removeEventListener('keydown', handleEscape, true) }
+  }, [closeRelink, relink, relinkClosing])
+  const chooseRelink = useCallback(async () => {
+    if (!relink?.ref.filePath || relink.busy) return
+    const request = ++relinkSequence.current
+    setRelink((current) => current ? { ...current, busy: true, prepared: undefined, batch: undefined, selected: [], error: undefined } : current)
+    try {
+      const selected = await openFileDialog()
+      if (request !== relinkSequence.current) return
+      if (typeof selected !== 'string') { setRelink((current) => current ? { ...current, busy: false } : current); return }
+      if (isSameFilePath(selected, relink.ref.filePath)) {
+        setAvailability((current) => ({ ...current, [relink.ref.documentId]: 'available' }))
+        closeRelink()
+        toast.success('已恢复原文件访问权限')
+        return
+      }
+      if (useEditorStore.getState().tabs.some((tab) => tab.modified && isSameFilePath(tab.filePath, selected))) throw new Error('目标文件有未保存的草稿，请先保存或处理草稿')
+      const prepared = await prepareReadingRelink(relink.item, relink.ref.filePath, relink.location, selected)
+      if (request !== relinkSequence.current) return
+      if (useEditorStore.getState().tabs.some((tab) => tab.modified && isSameFilePath(tab.filePath, prepared.candidate.displayPath))) throw new Error('目标文件有未保存的草稿，请先保存或处理草稿')
+      setRelink((current) => current ? { ...current, busy: false, prepared } : current)
+    } catch (error) {
+      if (request === relinkSequence.current) setRelink((current) => current ? { ...current, busy: false, error: error instanceof Error ? error.message : String(error) } : current)
+    }
+  }, [closeRelink, relink])
+  const checkOtherRelinks = useCallback(async () => {
+    if (!relink?.prepared || !relink.ref.filePath || relink.busy) return
+    const sequence = ++relinkSequence.current
+    setRelink((current) => current ? { ...current, busy: true, error: undefined } : current)
+    try {
+      const batch = await prepareReadingRelinkBatch(relink.ref.filePath, relink.prepared.candidatePath)
+      if (sequence === relinkSequence.current) setRelink((current) => current ? { ...current, batch, selected: [], busy: false } : current)
+    } catch (error) {
+      if (sequence === relinkSequence.current) setRelink((current) => current ? { ...current, busy: false, error: error instanceof Error ? error.message : String(error) } : current)
+    }
+  }, [relink])
+  const confirmBatchRelink = useCallback(async () => {
+    if (!relink?.batch || !relink.prepared || !relink.selected?.length || relink.busy) return
+    if (useEditorStore.getState().tabs.some((tab) => tab.modified && isSameFilePath(tab.filePath, relink.prepared!.candidate.displayPath))) {
+      setRelink((current) => current ? { ...current, batch: undefined, error: '目标文件有未保存的草稿，请先保存或处理草稿' } : current)
+      return
+    }
+    setRelink((current) => current ? { ...current, busy: true, error: undefined } : current)
+    try {
+      const selected = relink.batch.filter((group) => relink.selected!.includes(group.item.key))
+      const results = await commitReadingRelinkBatch(selected)
+      for (const result of results) {
+        if (result.kind === 'mark') applyMarkRelink(relink.prepared.oldPath, result.mark)
+        else applyAiRelink(result.artifact)
+      }
+      setAvailability((current) => ({ ...current, [`path:${normalizeFilePath(relink.prepared!.candidate.displayPath)}`]: 'available' }))
+      closeRelink()
+      toast.success('已批量恢复核验通过的来源')
+    } catch (error) {
+      setRelink((current) => current ? { ...current, busy: false, batch: undefined, error: error instanceof Error ? error.message : String(error) } : current)
+    }
+  }, [applyAiRelink, applyMarkRelink, closeRelink, relink])
+  const confirmRelink = useCallback(async () => {
+    const prepared = relink?.prepared
+    if (!relink || !prepared?.anchor || relink.busy) return
+    if (useEditorStore.getState().tabs.some((tab) => tab.modified && isSameFilePath(tab.filePath, prepared.candidate.displayPath))) {
+      setRelink((current) => current ? { ...current, prepared: undefined, error: '目标文件有未保存的草稿，请先保存或处理草稿' } : current)
+      return
+    }
+    setRelink((current) => current ? { ...current, busy: true, error: undefined } : current)
+    try {
+      const result = await commitReadingRelink(prepared)
+      if (result.kind === 'mark') applyMarkRelink(prepared.oldPath, result.mark)
+      else applyAiRelink(result.artifact)
+      setAvailability((current) => ({ ...current, [`path:${normalizeFilePath(prepared.candidate.displayPath)}`]: 'available' }))
+      closeRelink()
+      toast.success('来源已重新关联，原文位置已核验')
+    } catch (error) {
+      setRelink((current) => current ? { ...current, busy: false, prepared: undefined, error: error instanceof Error ? error.message : String(error) } : current)
+    }
+  }, [applyAiRelink, applyMarkRelink, closeRelink, relink])
   const detailItems = useMemo(() => detailContent.items.filter((item) => matchesDetailFilter(item, detailContent.filter)), [detailContent])
   const positionedDetail = useMemo(() => {
     if (!selectedDocument || detailContent.sort !== 'source' || !documentModel) return { positioned: [], other: detailItems }
@@ -708,8 +890,11 @@ export function ReadingArtifactCenter({
       onUpdateMark={updateCardMark}
       onDelete={deleteCard}
       onOpenAiSource={onOpenAiSource}
+      onRelink={beginRelink}
     />
   )
+
+  const recoverableBatchKeys = relink?.batch?.filter((group) => group.locations.some((entry) => entry.anchor)).map((group) => group.item.key) ?? []
 
   return (
     <CardOrganizationContext.Provider value={cardOrganization}>
@@ -815,8 +1000,147 @@ export function ReadingArtifactCenter({
             <button type="button" disabled={documentsLoading} onClick={() => void loadDocuments(true)} className="mt-3 w-full rounded-md border border-gm-border py-2 text-caption text-gm-text-secondary hover:bg-gm-surface-hover disabled:opacity-50">{documentsLoading ? '加载中…' : '加载更多'}</button>
           )}
       </div>
+      {relink && createPortal(<div className={`gm-settings-mask gm-ai-shortcut-dialog-mask fixed inset-0 z-[1100] flex items-center justify-center p-4 ${relinkClosing ? 'is-closing pointer-events-none' : ''}`} onMouseDown={(event) => { if (event.target === event.currentTarget && !relink.busy && !relinkClosing) closeRelink() }}>
+        <div className={`gm-settings-modal gm-ai-shortcut-dialog-panel w-full max-w-[560px] ${relinkClosing ? 'is-closing' : ''}`}>
+          <div role="dialog" aria-modal="true" aria-labelledby="reading-relink-title" className="flex max-h-[calc(100dvh-64px)] flex-col overflow-hidden">
+            <header className="flex shrink-0 items-center justify-between gap-3 border-b border-gm-border-subtle pb-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-gm-primary/10 text-gm-primary"><Link2 size={16} aria-hidden="true" /></span>
+                <h3 id="reading-relink-title" className="text-heading font-bold text-gm-text">重新关联来源</h3>
+              </div>
+              <button type="button" aria-label="关闭重新关联" disabled={relink.busy} onClick={closeRelink} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-gm-text-secondary hover:bg-gm-surface-hover hover:text-gm-text disabled:opacity-50"><X size={16} aria-hidden="true" /></button>
+            </header>
+            <div className="-mx-4 min-h-0 space-y-4 overflow-y-auto px-4 py-4 text-caption">
+              <section className="space-y-2 rounded-xl border border-gm-border-subtle bg-gm-canvas p-3">
+                <h4 className="flex items-center gap-2 font-bold text-gm-text"><FileText size={15} className="text-gm-text-tertiary" aria-hidden="true" />原文件</h4>
+                <p className="break-all text-micro text-gm-text-tertiary">{relink.ref.filePath || '原路径未知'}</p>
+                {relink.item.anchor
+                  ? <RelinkExcerpt before={relink.item.anchor.contextBefore} quote={relink.item.anchor.quote} after={relink.item.anchor.contextAfter} />
+                  : <RelinkExcerpt quote={relink.prepared ? (relink.prepared.quote || '没有可核验的原文选区') : (relink.item.source === 'user' ? relink.item.quote : '选择文件后核验历史选区')} />}
+              </section>
+              <section className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="font-bold text-gm-text">选择新来源</h4>
+                  <p className="mt-1 text-micro text-gm-text-tertiary">取消关联后，所选文件的访问授权仍会保留。</p>
+                </div>
+                <button autoFocus type="button" disabled={relink.busy} onClick={() => void chooseRelink()} className="inline-flex items-center gap-2 rounded-lg border border-gm-primary/25 bg-gm-primary/10 px-3 py-2 font-medium text-gm-primary hover:bg-gm-primary/15 focus-visible:outline focus-visible:outline-1 focus-visible:outline-gm-primary disabled:opacity-50"><FolderOpen size={15} aria-hidden="true" />选择 Markdown 文件</button>
+              </section>
+              {relink.item.source === 'ai' && <section className="space-y-2 rounded-lg border border-gm-border-subtle p-3">
+                <h4 className="font-bold text-gm-text">从工作区查找</h4>
+                <p className="text-caption text-gm-text-secondary">在一个已授权的工作区查找内容完全相同的文件。选中后仍需核对原文。</p>
+                {!relink.ref.contentHash || !/^[a-f\d]{64}$/i.test(relink.ref.contentHash)
+                  ? <p className="text-sm text-gm-text-tertiary">此来源没有可信的完整文件版本，仍可手动选择文件核对。</p>
+                  : workspaceRoots.length === 0
+                    ? <p className="text-sm text-gm-text-tertiary">没有已授权工作区可供搜索。</p>
+                    : <>
+                      <label className="flex items-center gap-2 text-sm">搜索范围
+                        <select aria-label="选择搜索范围" disabled={relink.busy} value={relink.searchRootId ?? ''} onChange={(event) => setRelink((current) => current ? { ...current, searchRootId: event.target.value, searchResults: undefined, error: undefined } : current)} className="min-w-0 flex-1 rounded-md border border-gm-border bg-gm-canvas px-2 py-1">
+                          <option value="">选择已授权工作区</option>
+                          {workspaceRoots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}
+                        </select>
+                      </label>
+                      {relinkSearchController.current
+                        ? <button type="button" onClick={cancelRelinkSearch} className="rounded-md border border-gm-border px-3 py-1.5">取消搜索</button>
+                        : <button type="button" disabled={relink.busy || !workspaceRoots.some((root) => root.id === relink.searchRootId)} onClick={() => void searchRelink()} className="rounded-md border border-gm-border px-3 py-1.5 disabled:opacity-50">搜索相同版本</button>}
+                      {relink.searchResults && <div className="space-y-1" role="status" aria-live="polite">
+                        {relink.searchResults.timedOut && <p className="text-sm text-gm-warning">搜索超过 20 秒已停止；可缩小范围后重试。</p>}
+                        {!relink.searchResults.timedOut && relink.searchResults.files.length === 0 && <p className="text-sm text-gm-text-secondary">此工作区内没有找到版本完全相同的文件。</p>}
+                        {relink.searchResults.files.map((candidate) => <button key={candidate.relativePath} type="button" disabled={relink.busy} onClick={() => void chooseRelinkSearchCandidate(candidate.relativePath, candidate.version)} className="block w-full break-all rounded-md px-2 py-1.5 text-left text-sm hover:bg-gm-surface-hover">{candidate.relativePath} · 选择并核对</button>)}
+                        {relink.searchResults.resultsLimited && <p className="text-sm text-gm-warning">相同版本候选超过 10 个，仅显示前 10 个。</p>}
+                        {relink.searchResults.scanLimited && <p className="text-sm text-gm-warning">扫描达到范围上限，结果可能不完整。</p>}
+                        {(relink.searchResults.tooLarge > 0 || relink.searchResults.unreadable > 0 || relink.searchResults.invalidUtf8 > 0) && <p className="text-sm text-gm-text-tertiary">部分文件因过大、无法读取或编码无效而跳过。</p>}
+                      </div>}
+                    </>}
+              </section>}
+              {relink.prepared && (
+                <section className="space-y-2 rounded-xl border border-gm-border-subtle bg-gm-surface-elevated p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-bold text-gm-text">候选文件</h4>
+                    {relink.prepared.anchor && <span className="inline-flex items-center gap-1 rounded-md bg-gm-success/10 px-2 py-1 text-micro font-medium text-gm-success"><Check size={12} aria-hidden="true" />原文位置已核验</span>}
+                  </div>
+                  <p className="break-all text-micro text-gm-text-secondary">{relink.prepared.candidate.displayPath}</p>
+                  {relink.prepared.anchor
+                    ? <RelinkExcerpt before={relink.prepared.anchor.contextBefore} quote={relink.prepared.anchor.quote} after={relink.prepared.anchor.contextAfter} />
+                    : <p className="text-gm-warning">{relink.prepared.failureReason || '未找到唯一可靠位置，不能关联'}</p>}
+                </section>
+              )}
+              {relink.prepared && !relink.batch && (
+                <button type="button" disabled={relink.busy} aria-label="检查此旧文件的其他成果" onClick={() => void checkOtherRelinks()} className="flex w-full items-center gap-2.5 rounded-xl border border-gm-primary/25 bg-gm-primary/5 p-3 text-left hover:bg-gm-primary/10 focus-visible:outline focus-visible:outline-1 focus-visible:outline-gm-primary disabled:opacity-50">
+                  <Files size={17} className="shrink-0 text-gm-primary" aria-hidden="true" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-bold text-gm-primary">检查此旧文件的其他成果</span>
+                    <span className="mt-0.5 block text-micro text-gm-text-secondary">一次核对同一文件的成果，勾选后批量恢复。</span>
+                  </span>
+                  <ArrowRight size={15} className="shrink-0 text-gm-primary" aria-hidden="true" />
+                </button>
+              )}
+              {relink.batch && (
+                <section className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="font-bold text-gm-text">批量恢复阅读成果</h4>
+                      <p className="mt-1 text-micro text-gm-text-secondary">可恢复 {relink.batch.reduce((sum, group) => sum + group.locations.filter((entry) => entry.anchor).length, 0)} 处 · 无法恢复 {relink.batch.reduce((sum, group) => sum + group.locations.filter((entry) => !entry.anchor).length, 0)} 处</p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Button type="default" size="small" disabled={relink.busy || recoverableBatchKeys.every((key) => relink.selected?.includes(key))} onClick={() => setRelink((current) => current ? { ...current, selected: recoverableBatchKeys } : current)}>全选可恢复项</Button>
+                      <Button type="default" size="small" disabled={relink.busy} onClick={() => void checkOtherRelinks()}>重新核对</Button>
+                    </div>
+                  </div>
+                  {relink.batch.length === 0 && <p className="rounded-lg border border-gm-border-subtle px-3 py-2 text-gm-text-secondary">没有找到此文件的阅读成果。</p>}
+                  {relink.batch.map((group) => {
+                    const recoverable = group.locations.filter((entry) => entry.anchor).length
+                    const selected = relink.selected?.includes(group.item.key) ?? false
+                    return (
+                      <div key={group.item.key} className={`space-y-2 rounded-lg border p-2.5 ${!recoverable ? 'border-dashed border-gm-border bg-gm-canvas' : selected ? 'border-gm-primary/40 bg-gm-primary/5' : 'border-gm-border-subtle bg-gm-surface-elevated'}`}>
+                        {recoverable ? (
+                          <label className="flex items-start gap-2">
+                            <input type="checkbox" className="mt-0.5 shrink-0 accent-gm-primary" disabled={relink.busy} checked={selected} onChange={(event) => setRelink((current) => current ? { ...current, selected: event.target.checked ? [...(current.selected ?? []), group.item.key] : (current.selected ?? []).filter((key) => key !== group.item.key) } : current)} />
+                            <span className="min-w-0 break-words font-medium text-gm-text">{group.item.title} <span className="text-micro font-normal text-gm-text-tertiary">可恢复 {recoverable} 处{recoverable < group.locations.length && ` · 无法恢复 ${group.locations.length - recoverable} 处`}</span></span>
+                          </label>
+                        ) : (
+                          <p className="flex items-center gap-2 text-gm-text-secondary"><CircleMinus size={14} className="shrink-0" aria-hidden="true" /><span className="min-w-0 flex-1 break-words">{group.item.title}</span><span className="shrink-0 text-micro text-gm-warning">无法恢复</span></p>
+                        )}
+                        {group.locations.map((entry, index) => (
+                          <div key={index} className="space-y-1 pl-5">
+                            {entry.anchor ? (
+                              <>
+                                <p className="text-micro text-gm-success">已核验</p>
+                                <RelinkExcerpt before={entry.anchor.contextBefore} quote={entry.anchor.quote} after={entry.anchor.contextAfter} />
+                              </>
+                            ) : (
+                              <>
+                                {(entry.quote || group.item.content) && <p className="line-clamp-3 whitespace-pre-wrap break-words text-caption text-gm-text-secondary">{entry.quote || group.item.content}</p>}
+                                <p className="whitespace-pre-wrap break-words text-micro text-gm-text-tertiary">{entry.failureReason || '在候选文件中找不到可核验的原文位置'}</p>
+                              </>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  })}
+                </section>
+              )}
+              {relink.error && <p role="alert" className="break-words rounded-lg border border-gm-error/20 bg-gm-error/5 p-2.5 text-gm-error">{relink.error}</p>}
+            </div>
+            <footer className="flex shrink-0 justify-end gap-2 border-t border-gm-border-subtle pt-3">
+              <Button type="default" size="small" disabled={relink.busy} onClick={closeRelink}>取消</Button>
+              {relink.batch
+                ? <Button type="primary" size="small" disabled={relink.busy || !relink.selected?.length} onClick={() => void confirmBatchRelink()}>恢复选中成果</Button>
+                : <Button type="primary" size="small" disabled={relink.busy || !relink.prepared?.anchor} onClick={() => void confirmRelink()}>确认关联</Button>}
+            </footer>
+          </div>
+        </div>
+      </div>, document.body)}
     </div>
     </CardOrganizationContext.Provider>
+  )
+}
+
+function RelinkExcerpt({ before, quote, after }: { before?: string; quote?: string; after?: string }) {
+  return (
+    <blockquote className="whitespace-pre-wrap break-words rounded-r-md border-l-2 border-gm-primary/30 bg-gm-primary/5 px-2.5 py-1.5 text-caption text-gm-text-secondary">
+      {before}<mark className="rounded bg-gm-primary/10 text-gm-text">{quote}</mark>{after}
+    </blockquote>
   )
 }
 
@@ -1043,13 +1367,14 @@ function ExpandableText({
   )
 }
 
-const ArtifactCard = memo(function ArtifactCard({ item, sourceAvailability, artifact, uiStates, anchorStatus, currentDocument, reducedMotion, expanded, onToggleExpand: toggleExpand, onNavigateMark: navigateMark, onUpdateMark: updateMark, onDelete, onOpenAiSource: openAiSource }: {
+const ArtifactCard = memo(function ArtifactCard({ item, sourceAvailability, artifact, uiStates, anchorStatus, currentDocument, reducedMotion, expanded, onToggleExpand: toggleExpand, onNavigateMark: navigateMark, onUpdateMark: updateMark, onDelete, onOpenAiSource: openAiSource, onRelink }: {
   item: ReadingArtifactItem; sourceAvailability: string; artifact?: ReadingArtifact; uiStates: Map<string, CardUiState>
   anchorStatus?: SourceAnchorStatus; currentDocument?: ReadingArtifactDocumentRef | null; reducedMotion: boolean; expanded: boolean
   onToggleExpand: (key: string) => void; onNavigateMark: (id: string) => Promise<void>
   onUpdateMark: (item: ReadingArtifactItem, color?: ReadingMarkColor, note?: string) => Promise<boolean>
   onDelete: (item: ReadingArtifactItem) => Promise<void>
   onOpenAiSource: (artifact: ReadingArtifact, ref: ReadingArtifactDocumentRef, location?: ReadingArtifactLocation) => void | Promise<void>
+  onRelink: (item: ReadingArtifactItem, ref: ReadingArtifactDocumentRef, location?: ReadingArtifactLocation) => void
 }) {
   const saved = uiStates.get(item.key)
   const initial = saved?.content === item.content ? saved : undefined
@@ -1145,7 +1470,7 @@ const ArtifactCard = memo(function ArtifactCard({ item, sourceAvailability, arti
           {item.type === 'annotation' && <section className="rounded-xl border px-3 py-2.5" style={COLOR_NOTE_STYLES[color]}><h4 className="mb-1.5 text-micro font-bold tracking-wide text-gm-primary">我的批注</h4>{editing ? <div><textarea disabled={saving} value={note} onChange={(event) => setNote(event.target.value)} className="min-h-24 w-full resize-y rounded-lg border border-gm-border-subtle bg-gm-canvas/65 p-2.5 text-caption leading-relaxed text-gm-text outline-none focus:border-gm-primary" style={{ fontSize: 'var(--gm-ai-chat-font-size)' }} /><div className="mt-2 flex justify-end gap-2"><button type="button" disabled={saving} onClick={() => { setNote(item.content ?? ''); setEditing(false) }} className="rounded-md px-2 py-1 text-micro text-gm-text-tertiary hover:bg-gm-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gm-primary/40">取消</button><button type="button" disabled={saving} onClick={() => void onUpdateMark(undefined, note).then((saved) => { if (saved) setEditing(false) })} className="rounded-md px-2 py-1 text-micro font-bold text-gm-primary hover:bg-gm-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gm-primary/40">保存</button></div></div> : item.content && <ExpandableText text={item.content} lines={5} expanded={contentExpanded} reducedMotion={reducedMotion} onOverflowChange={(value) => updateContentOverflow('note', value)} className="whitespace-pre-wrap break-words text-caption leading-[1.65] text-gm-text" />}</section>}
         </div>}
         {canExpand && !editing && <button type="button" aria-expanded={contentExpanded} aria-controls={contentId} onClick={() => { if (isUser) setManualExpanded((value) => !value); else onToggleExpand?.() }} className="mt-2 inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-micro font-bold text-gm-primary outline-none transition-colors hover:bg-gm-primary/5 focus-visible:ring-1 focus-visible:ring-gm-primary/40 active:scale-[0.98]"><span>{contentExpanded ? '收起' : '展开全文'}</span><ChevronDown size={14} strokeWidth={1.8} className={`transition-transform duration-200 ${contentExpanded ? 'rotate-180' : ''}`} aria-hidden="true" /></button>}
-        {refs.length > 0 && <div className="mt-3 flex flex-wrap gap-1.5">{refs.map((ref) => <button key={ref.documentId} type="button" disabled={!ref.filePath || availability[ref.documentId] === 'unavailable'} onClick={onNavigateMark} className="flex min-w-0 max-w-full items-center gap-2 rounded-xl border border-gm-border-subtle/80 bg-gm-canvas/45 px-2.5 py-2 text-left text-micro text-gm-text-secondary transition-colors hover:border-gm-primary/35 hover:text-gm-primary disabled:cursor-not-allowed disabled:text-gm-warning"><FileText size={15} strokeWidth={1.7} aria-hidden="true" /><span className="truncate">{availability[ref.documentId] === 'unavailable' ? `${ref.fileName} · 来源文档不可用` : `${ref.fileName} · 查看原文`}</span><ChevronRight size={14} strokeWidth={1.8} className="ml-auto shrink-0 text-gm-text-tertiary" aria-hidden="true" /></button>)}</div>}
+        {refs.length > 0 && <div className="mt-3 flex flex-wrap gap-1.5">{refs.map((ref) => <button key={ref.documentId} type="button" disabled={!ref.filePath} onClick={() => availability[ref.documentId] === 'unavailable' ? onRelink(item, ref) : onNavigateMark()} className="flex min-w-0 max-w-full items-center gap-2 rounded-xl border border-gm-border-subtle/80 bg-gm-canvas/45 px-2.5 py-2 text-left text-micro text-gm-text-secondary transition-colors hover:border-gm-primary/35 hover:text-gm-primary disabled:cursor-not-allowed disabled:text-gm-warning"><FileText size={15} strokeWidth={1.7} aria-hidden="true" /><span className="truncate">{availability[ref.documentId] === 'unavailable' ? `${ref.fileName} · 来源文档不可用 · 重新关联` : `${ref.fileName} · 查看原文`}</span><ChevronRight size={14} strokeWidth={1.8} className="ml-auto shrink-0 text-gm-text-tertiary" aria-hidden="true" /></button>)}</div>}
         <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-gm-border-subtle/80 pt-3">{(['yellow', 'green', 'blue', 'pink'] as const).map((nextColor) => <button key={nextColor} type="button" aria-label={`改为${nextColor}`} disabled={saving} onClick={() => void onUpdateMark(nextColor)} className={`h-4 w-4 rounded-full outline-none transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-gm-primary/50 focus-visible:ring-offset-2 ${COLOR_STYLES[nextColor]} ${color === nextColor ? 'ring-2 ring-gm-primary ring-offset-1' : ''}`} />)}{item.type === 'annotation' && <button type="button" disabled={saving} onClick={() => setEditing(true)} className="ml-1 rounded-md px-2 py-1 text-micro font-bold text-gm-primary hover:bg-gm-primary/5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gm-primary/40">编辑批注</button>}<div className="ml-auto">{categoryLabels}</div></div>
       </div>
     ) : (
@@ -1185,7 +1510,7 @@ const ArtifactCard = memo(function ArtifactCard({ item, sourceAvailability, arti
                     const unavailable = !ref.filePath || availability[ref.documentId] === 'unavailable'
                     const position = [location?.headingPath?.join(' / '), location?.startLine ? `L${location.startLine}-${location.endLine ?? location.startLine}` : ''].filter(Boolean).join(' · ')
                     const label = `${ref.fileName}${ref.locations.length > 1 ? ` · ${position || `区块 ${index + 1}`}` : ''} · ${unavailable ? '来源文档不可用' : '查看原文'}`
-                    return <button key={index} type="button" aria-label={label} disabled={unavailable} onClick={() => void onOpenAiSource(ref, location)} className={`flex w-full min-w-0 items-center gap-2 rounded-lg px-1.5 py-1 text-left text-micro transition-colors hover:text-gm-primary disabled:cursor-not-allowed disabled:text-gm-warning ${currentDocument?.documentId === ref.documentId ? 'text-gm-primary' : 'text-gm-text-secondary'}`}><FileText size={15} strokeWidth={1.7} aria-hidden="true" /><span className="min-w-0 flex-1"><span className="block truncate">{label}</span>{position && ref.locations.length <= 1 && <span className="block text-gm-text-tertiary">{position}</span>}</span><ChevronRight size={14} strokeWidth={1.8} className="shrink-0 text-gm-text-tertiary" aria-hidden="true" /></button>
+                    return <button key={index} type="button" aria-label={unavailable && ref.filePath ? `${label} · 重新关联` : label} disabled={!ref.filePath} onClick={() => unavailable ? onRelink(item, ref, location) : void onOpenAiSource(ref, location)} className={`flex w-full min-w-0 items-center gap-2 rounded-lg px-1.5 py-1 text-left text-micro transition-colors hover:text-gm-primary disabled:cursor-not-allowed disabled:text-gm-warning ${currentDocument?.documentId === ref.documentId ? 'text-gm-primary' : 'text-gm-text-secondary'}`}><FileText size={15} strokeWidth={1.7} aria-hidden="true" /><span className="min-w-0 flex-1"><span className="block truncate">{label}{unavailable && ref.filePath ? ' · 重新关联' : ''}</span>{position && ref.locations.length <= 1 && <span className="block text-gm-text-tertiary">{position}</span>}</span><ChevronRight size={14} strokeWidth={1.8} className="shrink-0 text-gm-text-tertiary" aria-hidden="true" /></button>
                   })}
                 </div>)}{webReferences.map((reference, index) => <a key={`${reference.url}-${index}`} aria-label={`打开来源 ${reference.title || reference.url}`} href={reference.url} target="_blank" rel="noreferrer" className="flex min-w-0 max-w-full items-center gap-2 rounded-xl border border-gm-border-subtle/80 bg-gm-canvas/45 px-2.5 py-2 text-left text-micro text-gm-text-secondary transition-colors hover:border-gm-primary/35 hover:text-gm-primary"><ExternalLink size={15} strokeWidth={1.7} aria-hidden="true" /><span className="truncate">{reference.title || reference.url}</span><ChevronRight size={14} strokeWidth={1.8} className="ml-auto shrink-0 text-gm-text-tertiary" aria-hidden="true" /></a>)}{memoryReferences.map((reference, index) => <div key={`memory-${reference.memoryId}-${index}`} className="w-full rounded-xl border border-gm-border-subtle/80 bg-gm-canvas/45 px-2.5 py-2 text-micro leading-relaxed text-gm-text-secondary"><span className="mr-1 font-bold text-gm-text-tertiary">记忆</span><span className="whitespace-pre-wrap break-words">{reference.content}</span></div>)}{refs.length === 0 && webReferences.length === 0 && memoryReferences.length === 0 && <span className="text-micro text-gm-text-tertiary">暂无可跳转来源</span>}</div>{anchorStatus === 'changed' && <p className="mt-1.5 text-micro text-gm-warning">原文已变更，定位可能偏移</p>}</section>
               </div>

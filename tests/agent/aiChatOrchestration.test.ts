@@ -23,6 +23,16 @@ const selectionTag: ContextTag = {
 }
 
 describe('AI chat orchestration helpers', () => {
+  it('assigns distinct knowledge references when the same lines contain a new version', () => {
+    const chunk = { filePath: 'C:/Temp/anonymous.md', startLine: 2, endLine: 4 }
+    const first = prepareAgentToolResultForModel(createSourceReferenceRegistry(), 'search_knowledge',
+      JSON.stringify({ results: [{ ...chunk, snippet: '旧证据', contentHash: 'old' }] }))
+    const second = prepareAgentToolResultForModel(first.registry, 'search_knowledge',
+      JSON.stringify({ results: [{ ...chunk, snippet: '新证据', contentHash: 'new' }] }))
+    expect(JSON.parse(first.result).results[0].referenceId).toBe('[S1]')
+    expect(JSON.parse(second.result).results[0].referenceId).toBe('[S2]')
+    expect(second.registry.entries[1].source).toMatchObject({ contentHash: 'new' })
+  })
   it('registers model-visible memories from tool results and reuses their IDs', () => {
     const memory = { kind: 'memory' as const, memoryId: 'anonymous-memory', content: '偏好简洁回答' }
     const first = prepareAgentToolResultForModel(createSourceReferenceRegistry(), 'search_memory', JSON.stringify({ memories: [memory] }))
@@ -76,7 +86,9 @@ describe('AI chat orchestration helpers', () => {
       selection.registry,
       'read_context_file',
       JSON.stringify({
-        source: { filePath: 'C:\\Temp\\anonymous.md', fileName: 'anonymous.md', startLine: 1, endLine: 20 },
+        mode: 'full', version: 'v', totalLength: 20, startOffset: 0, endOffset: 20, content: 'x'.repeat(20),
+        source: { mode: 'full', version: 'v', filePath: 'C:\\Temp\\anonymous.md', fileName: 'anonymous.md', startLine: 1, endLine: 20,
+          totalLength: 20, startOffset: 0, endOffset: 20 },
       }),
     )
 
@@ -101,6 +113,9 @@ describe('AI chat orchestration helpers', () => {
     expect(buildRoutingAppContext([selectionTag], true)).toEqual({
       hasRecentEdit: true,
       hasOpenFile: false,
+      hasFileAttachment: false,
+      hasFolderAttachment: false,
+      fileEvidenceComplete: false,
       hasSelection: true,
       hasContextTags: true,
     })

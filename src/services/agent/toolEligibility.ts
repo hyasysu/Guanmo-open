@@ -10,6 +10,7 @@ export interface ToolEligibilityContext {
   writeAllowed: boolean
   hasSelection: boolean
   hasReadableContext: boolean
+  hasFileAttachment?: boolean
   hasEditTarget: boolean
   memoryWriteRequested: boolean
   webEnabled: boolean

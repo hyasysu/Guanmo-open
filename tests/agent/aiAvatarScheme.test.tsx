@@ -1,6 +1,7 @@
 import { render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AiPanel } from '@/components/ai/AiPanel'
+import { useAppStore } from '@/stores/appStore'
 import { resolveAiAvatarStyle } from '@/stores/settingsStore'
 
 const aiChat = vi.hoisted(() => ({
@@ -46,8 +47,11 @@ vi.mock('@/stores/readingArtifactsStore', () => ({
 
 describe('AI 头像统一使用小球（AiAvatar）', () => {
   const scrollTo = vi.fn()
+  let previousPanelOpen: boolean
 
   beforeEach(() => {
+    previousPanelOpen = useAppStore.getState().aiPanelOpen
+    useAppStore.setState({ aiPanelOpen: true })
     scrollTo.mockReset()
     Object.defineProperty(HTMLElement.prototype, 'scrollTo', {
       configurable: true,
@@ -61,6 +65,7 @@ describe('AI 头像统一使用小球（AiAvatar）', () => {
   })
 
   afterEach(() => {
+    useAppStore.setState({ aiPanelOpen: previousPanelOpen })
     vi.unstubAllGlobals()
     delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo
   })

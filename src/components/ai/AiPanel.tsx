@@ -6,6 +6,7 @@ import { useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import type { RagSource, TimelineItem, PendingEdit } from '@/stores/chatStore'
 import { useAiChat } from '@/hooks/useAiChat'
+import { useDebugBridgeCommands } from '@/hooks/useDebugBridgeCommands'
 import { Button } from 'animal-island-ui'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -18,7 +19,7 @@ import { ContextMenu, ContextMenuItem } from '@/components/common/ContextMenu'
 import { readRememberedMarkdownFileForOpen } from '@/services/markdownFileOpenPolicy'
 import { describeFileOperationError } from '@/services/fileOperationErrors'
 import { useEditorStore } from '@/stores/editorStore'
-import { deleteConversationSession } from '@/services/agent/conversationCommands'
+import { deleteConversationSession, hasPersistedConversationTurn } from '@/services/agent/conversationCommands'
 import { isSameFilePath } from '@/services/pathIdentity'
 import { toast } from '@/services/toast'
 import type {
@@ -31,7 +32,7 @@ import type {
 } from '@/services/ai/types'
 import { resolveStoredSourceReferences, type SourceReferenceId } from '@/services/ai/sourceReferences'
 import { buildOriginalSelections, type OriginalSelectionSnapshot } from '@/services/originalSelections'
-import { AI_SHORTCUT_SUBMIT_EVENT } from '@/services/aiContext'
+import { addFileContextTag, addSelectionContextTag, AI_SHORTCUT_SUBMIT_EVENT } from '@/services/aiContext'
 import {
   consumePendingPanelNavigation,
   OPEN_AI_CHAT_EVENT,
@@ -47,7 +48,7 @@ import {
 import { applyPendingEditCommand } from '@/services/pendingEditCommand'
 import { saveAssistantMessageAsMarkdown } from '@/services/assistantMessageExport'
 import { ReadingArtifactCenter } from '@/components/reading-artifacts/ReadingArtifactCenter'
-import type { ReadingArtifactDocumentRef, ReadingArtifactLocation } from '@/services/readingArtifactCenter'
+import { getEffectiveReadingArtifactSource, getReadingArtifactRelinkProjection, resolveRelinkedAiAnchor, type ReadingArtifactDocumentRef, type ReadingArtifactLocation } from '@/services/readingArtifactCenter'
 import { useReadingArtifactsStore, type ReadingArtifactFilter } from '@/stores/readingArtifactsStore'
 import {
   type ReadingArtifact,
@@ -60,6 +61,8 @@ import {
   getReadingArtifactReferences,
   buildReadingArtifactReferences,
   resolveAnnotationPosition,
+  loadReadingArtifactItemByKeyCommand,
+  loadReadingArtifactItemsPageCommand,
 } from '@/services/agent/artifactCommands'
 import {
   cancelReadingReminder,
@@ -75,6 +78,10 @@ import {
 } from '@/services/readingReminderFeature'
 import { getRuntimeCapabilities } from '@/services/runtimeCapabilities'
 import { createMorphingSurfaceMotion } from '@/components/common/useMorphingMotion'
+import { createMarkdownPreviewModel } from '@/services/markdownPreviewModel'
+import { buildDocumentRangeInfo, getTextForSourceRange } from '@/services/previewHighlight'
+import { navigateToReadingMark } from '@/services/readingMarkNavigation'
+import { getReadingMarkById } from '@/services/readingMarks'
 
 type AiPanelProps = {
   productTourActive?: boolean
@@ -86,15 +93,18 @@ type AiPanelProps = {
   }
 }
 
-const STREAM_GROWTH_FOLLOW_PX = 240
-const STREAM_BOTTOM_GAP_PX = 96
-const STREAM_FOLLOW_INTERVAL_MS = 3000
+const COMPACT_REPLY_TOP_INSET_PX = 72
+const REPLY_BOTTOM_GAP_PX = 16
 const STREAM_SCROLL_DURATION_MS = 600
 const SAVE_CONTROLS_HIDE_DELAY_MS = 700
 const SEND_ANIMATION_DURATION_MS = 260
 const SEND_ANIMATION_FADE_MS = 120
 const SEND_ANIMATION_REVEAL_MS = 360
 const SEND_ANIMATION_POINT_SIZE = 12
+const DEBUG_AI_PLACEHOLDERS = new Set(['正在读取上下文...', '正在准备 AI 请求...', '正在初始化模型连接...'])
+const DEBUG_ARTIFACT_TYPES = ['summary', 'question_set', 'ai_explanation', 'reading_note', 'highlight', 'annotation']
+
+type DebugAiRequest = { userMessageId: string; sessionId: string; cancelled: boolean }
 
 type SendAnimationPhase = 'waiting' | 'flying' | 'arrived' | 'cancelled'
 
@@ -148,6 +158,84 @@ export function buildUserSelectionMap(messages: ChatMessage[]): Map<string, Orig
     .map((message) => [message.id!, buildOriginalSelections(message.tags)]))
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function debugText(value: string | undefined, limit = 12_000) {
+  const text = value ?? ''
+  return { text: text.slice(0, limit), truncated: text.length > limit }
+}
+
+function debugBridgeError(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code })
+}
+
+async function waitForDebugCondition<T>(read: () => T | null | undefined | false, code: string): Promise<T> {
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline) {
+    const value = read()
+    if (value) return value as T
+    await new Promise((resolvePromise) => window.setTimeout(resolvePromise, 25))
+  }
+  throw debugBridgeError(code, 'Timed out waiting for the reading source to open')
+}
+
+type DebugAiOutcome =
+  | { status: 'completed'; user: ChatMessage; assistant: ChatMessage }
+  | { status: 'failed'; error: string; user?: ChatMessage; assistant?: ChatMessage }
+  | { status: 'cancelled' | 'superseded' | 'timeout'; user?: ChatMessage; assistant?: ChatMessage }
+
+function waitForDebugAiOutcome(
+  userMessageId: string,
+  sessionId: string,
+  timeoutMs: number,
+  isCancelled: () => boolean,
+): Promise<DebugAiOutcome> {
+  return new Promise((resolve) => {
+    let done = false
+    let unsubscribe = () => {}
+    let timer: number | undefined
+    const finish = (outcome: DebugAiOutcome) => {
+      if (done) return
+      done = true
+      unsubscribe()
+      if (timer !== undefined) window.clearTimeout(timer)
+      resolve(outcome)
+    }
+    const inspect = () => {
+      const state = useChatStore.getState()
+      const user = state.messages.find((message) => message.id === userMessageId && message.role === 'user')
+      const assistant = state.messages.find((message) => message.parentId === userMessageId && message.role === 'assistant')
+      if (state.currentSessionId !== sessionId) {
+        finish({ status: 'superseded', user, assistant })
+        return
+      }
+      if (state.streaming) return
+      if (isCancelled()) {
+        finish({ status: 'cancelled', user, assistant })
+        return
+      }
+      if (state.error) {
+        finish({ status: 'failed', error: state.error, user, assistant })
+        return
+      }
+      if (!assistant) {
+        finish({ status: 'cancelled', user })
+        return
+      }
+      if (user && !DEBUG_AI_PLACEHOLDERS.has(assistant.content)) {
+        finish({ status: 'completed', user, assistant })
+        return
+      }
+      finish({ status: 'failed', error: 'AI stream ended without a final answer', user, assistant })
+    }
+    unsubscribe = useChatStore.subscribe(inspect)
+    timer = window.setTimeout(() => finish({ status: 'timeout' }), timeoutMs)
+    inspect()
+  })
+}
+
 export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }: AiPanelProps = {}) {
   const toggleAiPanel = useAppStore((s) => s.toggleAiPanel)
   const aiPanelOpen = useAppStore((s) => s.aiPanelOpen)
@@ -165,11 +253,13 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
   const historyRequestRef = useRef(false)
   const historyAnchorRef = useRef<{ element: HTMLElement; top: number; firstId: string | undefined } | null>(null)
   const chatContainerRef = useRef<HTMLDivElement>(null)
+  const [chatViewportVersion, setChatViewportVersion] = useState(0)
+  const [compactComposerHeight, setCompactComposerHeight] = useState(0)
   const autoFollowRef = useRef(true)
   const scrollFrameRef = useRef<number | null>(null)
   const streamAnimationFrameRef = useRef<number | null>(null)
   const streamingMessageIdRef = useRef<string | null>(null)
-  const lastStreamScrollAtRef = useRef(0)
+  const compactReplyAnchoredRef = useRef(false)
   const programmaticScrollUntilRef = useRef(0)
   const streamingRef = useRef(streaming)
   const streamScrollInterruptedRef = useRef(false)
@@ -177,6 +267,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
   const returnToChatScrollFrameRef = useRef<number | null>(null)
   const shouldScrollAfterReturnRef = useRef(false)
   const sendAnimationRef = useRef<SendAnimationState | null>(null)
+  const debugAiRequestRef = useRef<DebugAiRequest | null>(null)
   const sendAnimationTokenRef = useRef(0)
   const sendAnimationFrameRef = useRef<number | null>(null)
   const sendAnimationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -395,13 +486,27 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
     return el.scrollHeight - el.scrollTop - el.clientHeight < 50
   }, [])
 
+  const scrollCompactReply = useCallback((container: HTMLElement, target: number | (() => number)) => {
+    if (streamAnimationFrameRef.current !== null) cancelAnimationFrame(streamAnimationFrameRef.current)
+    programmaticScrollUntilRef.current = Date.now() + STREAM_SCROLL_DURATION_MS + 120
+    if (prefersReducedMotion()) {
+      streamAnimationFrameRef.current = null
+      container.scrollTo({ top: typeof target === 'function' ? target() : target, behavior: 'instant' })
+      return
+    }
+    const startTop = container.scrollTop
+    const startTime = performance.now()
+    const animate = (time: number) => {
+      const progress = Math.max(0, Math.min(1, (time - startTime) / STREAM_SCROLL_DURATION_MS))
+      const top = typeof target === 'function' ? target() : target
+      container.scrollTop = startTop + (top - startTop) * (1 - (1 - progress) ** 3)
+      streamAnimationFrameRef.current = progress < 1 ? requestAnimationFrame(animate) : null
+    }
+    streamAnimationFrameRef.current = requestAnimationFrame(animate)
+  }, [])
+
   useEffect(() => {
     streamingRef.current = streaming
-    if (!streaming) {
-      streamScrollInterruptedRef.current = false
-      if (streamAnimationFrameRef.current !== null) cancelAnimationFrame(streamAnimationFrameRef.current)
-      streamAnimationFrameRef.current = null
-    }
   }, [streaming])
 
   useEffect(() => () => {
@@ -417,7 +522,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
         && (sendAnimationRef.current.phase !== 'waiting' || Date.now() >= programmaticScrollUntilRef.current)) {
         finishSendAnimation('cancelled')
       }
-      if (!streamingRef.current) return
+      if (!streamingRef.current && streamAnimationFrameRef.current === null && scrollFrameRef.current === null) return
       if (streamAnimationFrameRef.current !== null) {
         cancelAnimationFrame(streamAnimationFrameRef.current)
         streamAnimationFrameRef.current = null
@@ -452,68 +557,115 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
     }
   }, [finishSendAnimation, isAtBottom, syncSendAnimationTarget])
 
+  useEffect(() => {
+    const container = chatContainerRef.current
+    if (!container || typeof ResizeObserver === 'undefined') return
+    const composer = fullscreenDragHandleProps
+      ? container.parentElement?.querySelector<HTMLElement>('[data-ai-prompt-composer]')
+      : null
+    const observer = new ResizeObserver(() => {
+      if (composer) setCompactComposerHeight(composer.getBoundingClientRect().height)
+      setChatViewportVersion((version) => version + 1)
+    })
+    observer.observe(container)
+    if (composer) observer.observe(composer)
+    const reply = streaming
+      ? container.querySelector<HTMLElement>('[data-chat-streaming="true"]')
+      : Array.from(container.querySelectorAll<HTMLElement>('[data-chat-message-id]'))
+        .find((element) => element.dataset.chatMessageId === streamingMessageIdRef.current)
+    if (reply) observer.observe(reply)
+    return () => observer.disconnect()
+  }, [fullscreenDragHandleProps, panelView, streaming, visibleMessages.length])
+
   // 合并同一帧内的滚动，避免长文本流式更新时反复触发布局。
   useEffect(() => {
-    if (streaming && streamScrollInterruptedRef.current) return
+    if (streamScrollInterruptedRef.current) return
     if (!autoFollowRef.current) return
     const container = chatContainerRef.current
     if (!container) return
-    if (streaming && pendingOutgoingMessageCountRef.current !== null) {
-      if (visibleMessages.length <= pendingOutgoingMessageCountRef.current) return
-      pendingOutgoingMessageCountRef.current = null
-      streamingMessageIdRef.current = null
-      // 用户刚发送消息，直接跳转到底部，后续流式更新按现有规则跟随
-      programmaticScrollUntilRef.current = Date.now() + 120
-      container.scrollTo({ top: container.scrollHeight })
-      return
-    }
+    if (streaming && pendingOutgoingMessageCountRef.current !== null
+      && visibleMessages.length <= pendingOutgoingMessageCountRef.current) return
     const lastMessage = visibleMessages[visibleMessages.length - 1]
     const lastMessageKey = lastMessage
       ? lastMessage.id || `${lastMessage.role}-${lastMessage.sessionId || 'live'}-${lastMessage.timestamp || visibleMessages.length - 1}`
       : null
     const isAssistantStreaming = Boolean(streaming && lastMessage?.role === 'assistant' && lastMessageKey)
+    if (streaming && pendingOutgoingMessageCountRef.current !== null && !isAssistantStreaming) return
 
     if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current)
     scrollFrameRef.current = requestAnimationFrame(() => {
       scrollFrameRef.current = null
+      const topInset = fullscreenDragHandleProps ? COMPACT_REPLY_TOP_INSET_PX : 0
+      const viewportTop = container.getBoundingClientRect().top + container.clientTop + topInset
+      const viewportBottom = container.getBoundingClientRect().top + container.clientTop + container.clientHeight
+        - (fullscreenDragHandleProps ? compactComposerHeight : 0)
       if (isAssistantStreaming && lastMessageKey) {
-        const streamingEl = container.querySelector<HTMLElement>('[data-chat-streaming="true"]')
-        if (!streamingEl) return
-
-        const isNewStreamingMessage = streamingMessageIdRef.current !== lastMessageKey
-        if (isNewStreamingMessage) {
-          if (streamAnimationFrameRef.current !== null) cancelAnimationFrame(streamAnimationFrameRef.current)
-          streamAnimationFrameRef.current = null
+        const reply = container.querySelector<HTMLElement>('[data-chat-streaming="true"]')
+        if (!reply) return
+        if (pendingOutgoingMessageCountRef.current !== null) {
+          pendingOutgoingMessageCountRef.current = null
           streamingMessageIdRef.current = lastMessageKey
-          lastStreamScrollAtRef.current = 0
-        }
-        const bottomGap = container.scrollHeight - container.scrollTop - container.clientHeight
-        if (bottomGap < STREAM_BOTTOM_GAP_PX + STREAM_GROWTH_FOLLOW_PX
-          || (lastStreamScrollAtRef.current && Date.now() - lastStreamScrollAtRef.current < STREAM_FOLLOW_INTERVAL_MS)) return
-
-        lastStreamScrollAtRef.current = Date.now()
-        const startTop = container.scrollTop
-        programmaticScrollUntilRef.current = Date.now() + STREAM_SCROLL_DURATION_MS + 120
-        if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-          container.scrollTo({ top: startTop + STREAM_GROWTH_FOLLOW_PX })
+          compactReplyAnchoredRef.current = false
+          const rect = reply.getBoundingClientRect()
+          if (rect.height > Math.max(0, viewportBottom - viewportTop)) {
+            compactReplyAnchoredRef.current = true
+            scrollCompactReply(container, Math.max(0, container.scrollTop + rect.top - viewportTop))
+            return
+          }
+          const distance = Math.max(0, rect.bottom + REPLY_BOTTOM_GAP_PX - viewportBottom)
+          if (distance > 0) {
+            programmaticScrollUntilRef.current = Date.now() + 120
+            container.scrollTo({ top: container.scrollTop + distance })
+          }
           return
         }
-        const startTime = performance.now()
-        const animateScroll = (time: number) => {
-          const progress = Math.min(1, (time - startTime) / STREAM_SCROLL_DURATION_MS)
-          container.scrollTop = startTop + STREAM_GROWTH_FOLLOW_PX * (1 - (1 - progress) ** 3)
-          streamAnimationFrameRef.current = progress < 1 ? requestAnimationFrame(animateScroll) : null
+        if (streamingMessageIdRef.current !== lastMessageKey) {
+          streamingMessageIdRef.current = lastMessageKey
+          compactReplyAnchoredRef.current = false
         }
-        streamAnimationFrameRef.current = requestAnimationFrame(animateScroll)
+        if (!compactReplyAnchoredRef.current && reply.getBoundingClientRect().height > Math.max(0, viewportBottom - viewportTop)) {
+          compactReplyAnchoredRef.current = true
+          const top = Math.max(0, container.scrollTop + reply.getBoundingClientRect().top - container.getBoundingClientRect().top - container.clientTop - topInset)
+          scrollCompactReply(container, top)
+        } else if (!fullscreenDragHandleProps && !compactReplyAnchoredRef.current) {
+          const rect = reply.getBoundingClientRect()
+          const firstLineBottom = rect.top + Math.min(rect.height, 48)
+          const distance = Math.max(0, firstLineBottom + REPLY_BOTTOM_GAP_PX - viewportBottom)
+          if (distance > 0) {
+            programmaticScrollUntilRef.current = Date.now() + 120
+            container.scrollTo({ top: container.scrollTop + distance })
+          }
+        }
         return
       }
-
       if (streamingMessageIdRef.current !== null) {
-        streamingMessageIdRef.current = null
-        if (!lastStreamScrollAtRef.current) {
-          programmaticScrollUntilRef.current = Date.now() + 120
-          container.scrollTo({ top: container.scrollHeight, behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+        if (streamingMessageIdRef.current !== lastMessageKey) {
+          if (streamAnimationFrameRef.current !== null) cancelAnimationFrame(streamAnimationFrameRef.current)
+          streamAnimationFrameRef.current = null
+          streamingMessageIdRef.current = null
+          return
         }
+        if (compactReplyAnchoredRef.current) return
+        if (streamAnimationFrameRef.current !== null) return
+        const reply = Array.from(container.querySelectorAll<HTMLElement>('[data-chat-message-id]'))
+          .find((element) => element.dataset.chatMessageId === streamingMessageIdRef.current)
+        if (!reply) {
+          streamingMessageIdRef.current = null
+          return
+        }
+        const getTarget = () => {
+          const top = container.getBoundingClientRect().top + container.clientTop + topInset
+          const bottom = container.getBoundingClientRect().top + container.clientTop + container.clientHeight
+            - (fullscreenDragHandleProps ? compactComposerHeight : 0)
+          const rect = reply.getBoundingClientRect()
+          const distance = rect.height > Math.max(0, bottom - top) || rect.top < top
+            ? rect.top - top
+            : Math.min(Math.max(0, rect.bottom + REPLY_BOTTOM_GAP_PX - bottom), Math.max(0, rect.top - top))
+          return Math.max(0, container.scrollTop + distance)
+        }
+        const rect = reply.getBoundingClientRect()
+        if (rect.height > Math.max(0, viewportBottom - viewportTop)) compactReplyAnchoredRef.current = true
+        if (Math.abs(getTarget() - container.scrollTop) > 0.5) scrollCompactReply(container, getTarget)
         return
       }
       programmaticScrollUntilRef.current = Date.now() + 120
@@ -525,7 +677,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
         scrollFrameRef.current = null
       }
     }
-  }, [visibleMessages, streaming])
+  }, [visibleMessages, streaming, fullscreenDragHandleProps, chatViewportVersion, compactComposerHeight, scrollCompactReply])
 
   // 发送后的自动滚动完成后，再测量气泡并启动形变。
   useEffect(() => {
@@ -615,6 +767,10 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
     const currentDraft = chatState.draftInput
     const currentContextTags = chatState.contextTags
     if ((!currentDraft.trim() && currentContextTags.length === 0) || chatState.streaming) return
+    if (streamAnimationFrameRef.current !== null) {
+      cancelAnimationFrame(streamAnimationFrameRef.current)
+      streamAnimationFrameRef.current = null
+    }
     if (source && sendMessageAnimationEnabled && !prefersReducedMotion()) {
       const sourceRect = source.getBoundingClientRect()
       const sourceX = sourceRect.left + sourceRect.width / 2
@@ -648,7 +804,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
     streamScrollInterruptedRef.current = false
     pendingOutgoingMessageCountRef.current = chatState.messages.filter((msg) => !msg.hidden).length
     streamingMessageIdRef.current = null
-    lastStreamScrollAtRef.current = 0
+    compactReplyAnchoredRef.current = false
     sendMessage(currentDraft, undefined, currentContextTags.length > 0 ? currentContextTags : undefined, undefined, reasoningMode)
     setDraftInput('')
     chatState.clearContextTags()
@@ -777,7 +933,10 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       toast.error('该成果未绑定来源文件')
       return
     }
-    const source = artifact.source
+    const source = getEffectiveReadingArtifactSource(artifact)
+    const proof = getReadingArtifactRelinkProjection(artifact)?.proofs.find((entry) =>
+      isSameFilePath(entry.filePath, documentRef.filePath)
+      && entry.startLine === location?.startLine && entry.endLine === location?.endLine)
     const anchorLines = location?.startLine && location?.endLine
       ? { startLine: location.startLine, endLine: location.endLine }
       : null
@@ -804,7 +963,15 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       // 批注：用当前文档内容解析定位（基于 Markdown model，不遍历 DOM）
       let revealStart = anchorLines?.startLine
       let revealEnd = anchorLines?.endLine
-      if (annotation) {
+      if (proof) {
+        const verified = resolveRelinkedAiAnchor(content, proof)
+        if (!verified) {
+          toast.error('原文位置已失效，无法准确定位')
+          return
+        }
+        revealStart = content.slice(0, verified.startOffset).split(/\r\n|\r|\n/).length
+        revealEnd = content.slice(0, Math.max(verified.startOffset, verified.endOffset - 1)).split(/\r\n|\r|\n/).length
+      } else if (annotation) {
         const position = resolveAnnotationPosition(content, annotation, source)
         if (position) {
           revealStart = position.startLine
@@ -846,10 +1013,10 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
   ) => {
     if (!databaseEnabled) {
       toast.error('阅读成果仅桌面版可用')
-      return
+      return undefined
     }
     const trimmed = content.trim()
-    if (!trimmed) return
+    if (!trimmed) return undefined
 
     // 批注：必须有本地来源锚点；批注正文为 AI 回答，引用快照取来源标题或行号
     if (type === 'annotation') {
@@ -878,13 +1045,15 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
         })
         if (saved) {
           toast.success('已保存为 AI 解读')
+          return saved
         } else {
           toast.error('保存 AI 解读失败')
+          return undefined
         }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : '保存 AI 解读失败')
+        return undefined
       }
-      return
     }
 
     const title = deriveArtifactTitle(type, trimmed)
@@ -902,13 +1071,274 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       })
       if (saved) {
         toast.success(`已保存为${ARTIFACT_TYPE_LABELS[type]}`)
+        return saved
       } else {
         toast.error('保存阅读成果失败')
+        return undefined
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存阅读成果失败')
+      return undefined
     }
   }, [databaseEnabled, saveArtifactFromMessage])
+
+  useDebugBridgeCommands(import.meta.env.DEV && import.meta.env.VITE_GUANMO_DEBUG_BRIDGE === '1' ? {
+    'ai.context.selection': (args) => {
+      if (!isRecord(args) || typeof args.tabId !== 'string'
+        || typeof args.from !== 'number' || !Number.isInteger(args.from)
+        || typeof args.to !== 'number' || !Number.isInteger(args.to)) {
+        throw debugBridgeError('invalid_selection', 'tabId, from and to are required')
+      }
+      const state = useEditorStore.getState()
+      const tab = state.tabs.find((item) => item.id === state.activeTabId)
+      if (!tab || tab.id !== args.tabId) throw debugBridgeError('document_changed', 'The requested document is no longer active')
+      const from = args.from as number
+      const to = args.to as number
+      if (from < 0 || to <= from || to > tab.content.length) throw debugBridgeError('selection_out_of_range', 'The selection is outside the current document')
+      const model = createMarkdownPreviewModel(tab.content)
+      const range = buildDocumentRangeInfo(model, from, to)
+      const text = getTextForSourceRange(model, from, to)
+      if (!range || !text.trim()) throw debugBridgeError('selection_not_visible', 'The selected source range has no visible Markdown text')
+      if (typeof args.expectedText === 'string' && args.expectedText !== text) {
+        throw debugBridgeError('selection_changed', 'The selected text no longer matches expectedText')
+      }
+      addSelectionContextTag({
+        title: tab.title,
+        filePath: tab.filePath,
+        text,
+        startLine: range.startLine,
+        endLine: range.endLine,
+        selectionFrom: from,
+        selectionTo: to,
+      })
+      const tag = useChatStore.getState().contextTags.find((item) => item.type === 'selection'
+        && item.filePath === (tab.filePath ?? null)
+        && item.selectionFrom === from && item.selectionTo === to)
+      if (!tag) throw debugBridgeError('context_limit_reached', 'The selection could not be added to the AI context')
+      return { tagId: tag.id, title: tag.title, text: tag.content, startLine: tag.startLine, endLine: tag.endLine, selectionFrom: from, selectionTo: to }
+    },
+    'ai.context.file': (args) => {
+      if (!isRecord(args) || typeof args.tabId !== 'string') throw debugBridgeError('invalid_file_context', 'tabId is required')
+      const state = useEditorStore.getState()
+      const tab = state.tabs.find((item) => item.id === state.activeTabId)
+      if (!tab || tab.id !== args.tabId) throw debugBridgeError('document_changed', 'The requested document is no longer active')
+      if (!tab.filePath) throw debugBridgeError('file_not_saved', 'Only a saved, open Markdown document can be attached')
+      if (args.filePath !== undefined && (typeof args.filePath !== 'string' || !isSameFilePath(args.filePath, tab.filePath))) {
+        throw debugBridgeError('file_not_authorized', 'Only the active, already-open document can be attached')
+      }
+      addFileContextTag({ title: tab.title, filePath: tab.filePath })
+      const tag = [...useChatStore.getState().contextTags].reverse().find((item) => item.type === 'file' && isSameFilePath(item.filePath, tab.filePath))
+      if (!tag) throw debugBridgeError('context_limit_reached', 'The file could not be added to the AI context')
+      return { tagId: tag.id, title: tag.title, filePath: tag.filePath, preview: tag.preview }
+    },
+    'ai.context.remove': (args) => {
+      if (!isRecord(args) || typeof args.tagId !== 'string') throw debugBridgeError('invalid_context_tag', 'tagId is required')
+      const state = useChatStore.getState()
+      if (!state.contextTags.some((tag) => tag.id === args.tagId)) throw debugBridgeError('context_tag_not_found', 'The context tag does not exist')
+      state.removeContextTag(args.tagId)
+      return { tagId: args.tagId, remaining: useChatStore.getState().contextTags.length }
+    },
+    'ai.send': (args) => {
+      if (args !== undefined && args !== null && (!isRecord(args) || (args.prompt !== undefined && typeof args.prompt !== 'string'))) {
+        throw debugBridgeError('invalid_ai_send', 'prompt must be a string')
+      }
+      const before = useChatStore.getState()
+      if (before.streaming) throw debugBridgeError('ai_busy', 'An AI response is already in progress')
+      const prompt = isRecord(args) && typeof args.prompt === 'string' ? args.prompt : undefined
+      if (prompt !== undefined) setDraftInput(prompt)
+      const current = useChatStore.getState()
+      if (!current.draftInput.trim() && current.contextTags.length === 0) throw debugBridgeError('empty_ai_request', 'A prompt or context tag is required')
+      const previousIds = new Set(current.messages.map((message) => message.id).filter((id): id is string => Boolean(id)))
+      const sessionId = current.currentSessionId
+      setPanelView('chat')
+      handleSend()
+      const sent = useChatStore.getState()
+      const user = [...sent.messages].reverse().find((message) => message.role === 'user' && message.id && !previousIds.has(message.id))
+      if (!user?.id) throw debugBridgeError('ai_send_not_accepted', 'The production send handler did not accept the request')
+      const assistant = sent.messages.find((message) => message.parentId === user.id && message.role === 'assistant')
+      debugAiRequestRef.current = { userMessageId: user.id, sessionId, cancelled: false }
+      return {
+        status: 'sent',
+        userMessageId: user.id,
+        assistantMessageId: assistant?.id,
+        sessionId,
+        promptLength: current.draftInput.length,
+        contextTagCount: current.contextTags.length,
+        remainingContextTags: sent.contextTags.length,
+      }
+    },
+    'ai.cancel': (args) => {
+      if (!isRecord(args) || typeof args.userMessageId !== 'string') throw debugBridgeError('invalid_ai_cancel', 'userMessageId is required')
+      const request = debugAiRequestRef.current
+      if (!request || request.userMessageId !== args.userMessageId) throw debugBridgeError('ai_request_not_owned', 'The request was not started through this Debug Bridge session')
+      const state = useChatStore.getState()
+      const latestUser = [...state.messages].reverse().find((message) => message.role === 'user')
+      if (!state.streaming || state.currentSessionId !== request.sessionId || latestUser?.id !== request.userMessageId) {
+        return { cancelled: false, status: 'already_finished', userMessageId: request.userMessageId }
+      }
+      request.cancelled = true
+      cancelStream()
+      return { cancelled: true, userMessageId: request.userMessageId }
+    },
+    'ai.wait': async (args) => {
+      if (!isRecord(args) || typeof args.userMessageId !== 'string') throw debugBridgeError('invalid_ai_wait', 'userMessageId is required')
+      const request = debugAiRequestRef.current
+      const state = useChatStore.getState()
+      const user = state.messages.find((message) => message.id === args.userMessageId && message.role === 'user')
+      if (!user) throw debugBridgeError('ai_message_not_found', 'The requested user message is not available in this session')
+      const sessionId = request?.userMessageId === args.userMessageId ? request.sessionId : state.currentSessionId
+      const timeoutMs = Number.isInteger(args.timeoutMs) ? Math.min(Math.max(args.timeoutMs as number, 100), 180_000) : 90_000
+      const outcome = await waitForDebugAiOutcome(
+        args.userMessageId,
+        sessionId,
+        timeoutMs,
+        () => {
+          const current = debugAiRequestRef.current
+          return current !== null && current.userMessageId === args.userMessageId && current.cancelled
+        },
+      )
+      if (outcome.status !== 'completed') {
+        return {
+          status: outcome.status,
+          userMessageId: args.userMessageId,
+          sessionId,
+          error: outcome.status === 'failed' ? outcome.error : undefined,
+          assistantMessageId: outcome.assistant?.id,
+        }
+      }
+
+      let persisted = false
+      let persistenceError: string | undefined
+      try {
+        await useChatStore.getState().saveCurrentSession()
+        persisted = await hasPersistedConversationTurn(sessionId, outcome.user.id, outcome.assistant.id)
+      } catch (error) {
+        persistenceError = error instanceof Error ? error.message : 'Chat persistence check failed'
+      }
+      const answer = debugText(outcome.assistant.content)
+      return {
+        status: 'completed',
+        userMessageId: outcome.user.id,
+        assistantMessageId: outcome.assistant.id,
+        sessionId,
+        answer: answer.text,
+        answerTruncated: answer.truncated,
+        sources: outcome.assistant.sources?.slice(0, 20) ?? [],
+        persisted,
+        persistenceError,
+      }
+    },
+    'reading.artifacts.list': async (args) => {
+      const options = isRecord(args) ? args : {}
+      const limit = Number.isInteger(options.limit) ? Math.min(Math.max(options.limit as number, 1), 50) : 20
+      const offset = Number.isInteger(options.offset) ? Math.max(options.offset as number, 0) : 0
+      const types = Array.isArray(options.types)
+        ? options.types.filter((type): type is string => typeof type === 'string' && DEBUG_ARTIFACT_TYPES.includes(type))
+        : DEBUG_ARTIFACT_TYPES
+      const page = await loadReadingArtifactItemsPageCommand({
+        view: 'recent',
+        independent: false,
+        types,
+        query: typeof options.query === 'string' ? options.query.slice(0, 200) : undefined,
+        sort: options.sort === 'source' ? 'source' : 'time',
+        limit,
+        offset,
+      })
+      return {
+        total: page.total,
+        hasMore: page.hasMore,
+        items: page.items.map((item) => {
+          const content = debugText(item.content, 3_000)
+          return {
+            key: item.key,
+            id: item.id,
+            backing: item.backing,
+            source: item.source,
+            type: item.type,
+            title: item.title,
+            documentRefs: item.documentRefs,
+            conversationId: item.conversationId,
+            createdAt: item.createdAt,
+            updatedAt: item.updatedAt,
+            content: content.text,
+            contentTruncated: content.truncated,
+          }
+        }),
+      }
+    },
+    'reading.artifacts.get': async (args) => {
+      if (!isRecord(args) || typeof args.key !== 'string') throw debugBridgeError('invalid_artifact_key', 'key is required')
+      const detail = await loadReadingArtifactItemByKeyCommand(args.key)
+      if (!detail) throw debugBridgeError('reading_artifact_not_found', 'The requested reading result does not exist')
+      const itemContent = debugText(detail.item.content, 12_000)
+      const artifactContent = debugText(detail.artifact?.content, 12_000)
+      return {
+        item: { ...detail.item, content: itemContent.text, contentTruncated: itemContent.truncated },
+        artifact: detail.artifact ? { ...detail.artifact, content: artifactContent.text, contentTruncated: artifactContent.truncated } : undefined,
+      }
+    },
+    'reading.artifacts.save': async (args) => {
+      if (!isRecord(args) || typeof args.messageId !== 'string'
+        || !['summary', 'question_set', 'annotation', 'note'].includes(String(args.type))) {
+        throw debugBridgeError('invalid_artifact_save', 'messageId and a supported reading result type are required')
+      }
+      const messages = useChatStore.getState().messages
+      const message = messages.find((item) => item.id === args.messageId && item.role === 'assistant')
+      if (!message || !message.content.trim() || useChatStore.getState().streaming) {
+        throw debugBridgeError('assistant_message_not_ready', 'A completed assistant message is required')
+      }
+      const parent = messages.find((item) => item.id === message.parentId && item.role === 'user')
+      const saved = await handleSaveAssistantAsArtifact(
+        args.type as ReadingArtifactType,
+        message.content,
+        message.sources,
+        message.contextMeta,
+        message.id,
+        parent?.displayContent ?? parent?.content,
+        parent ? buildOriginalSelections(parent.tags) : undefined,
+        message.referencedSourceIds,
+      )
+      if (!saved) throw debugBridgeError('artifact_save_failed', 'The assistant message could not be saved as a reading result')
+      return saved
+    },
+    'reading.artifacts.delete': async (args) => {
+      if (!isRecord(args) || typeof args.id !== 'string') throw debugBridgeError('invalid_artifact_id', 'id is required')
+      await useReadingArtifactsStore.getState().deleteArtifact(args.id)
+      const item = await loadReadingArtifactItemByKeyCommand(`ai:${args.id}`)
+      if (item) throw debugBridgeError('artifact_delete_unconfirmed', 'The reading result is still present after deletion')
+      return { id: args.id, deleted: true }
+    },
+    'reading.source.navigate': async (args) => {
+      if (!isRecord(args) || typeof args.key !== 'string') throw debugBridgeError('invalid_reading_source', 'key is required')
+      if (args.key.startsWith('mark:')) {
+        const markId = args.key.slice('mark:'.length)
+        if (!markId) throw debugBridgeError('invalid_reading_source', 'A reading mark ID is required')
+        const mark = await getReadingMarkById(markId)
+        const opened = await navigateToReadingMark(markId)
+        if (!opened) throw debugBridgeError('reading_source_not_opened', 'The reading mark source could not be opened')
+        return waitForDebugCondition(() => {
+          const state = useEditorStore.getState()
+          const tab = state.tabs.find((item) => item.filePath && isSameFilePath(item.filePath, mark.documentPath))
+          return tab && state.activeTabId === tab.id && state.viewMode === 'preview'
+            ? { tabId: tab.id, filePath: tab.filePath, viewMode: state.viewMode }
+            : null
+        }, 'reading_source_not_ready')
+      }
+      if (!args.key.startsWith('ai:')) throw debugBridgeError('invalid_reading_source', 'Unsupported reading result key')
+      const detail = await loadReadingArtifactItemByKeyCommand(args.key)
+      if (!detail?.artifact) throw debugBridgeError('reading_artifact_not_found', 'The requested AI reading result does not exist')
+      const documentRef = detail.item.documentRefs.find((reference) => reference.filePath)
+      if (!documentRef) throw debugBridgeError('reading_source_missing', 'The reading result has no local source file')
+      await handleOpenArtifactSource(detail.artifact, documentRef, documentRef.locations[0])
+      return waitForDebugCondition(() => {
+        const state = useEditorStore.getState()
+        const tab = state.tabs.find((item) => item.filePath && isSameFilePath(item.filePath, documentRef.filePath))
+        return tab && state.activeTabId === tab.id && state.viewMode === 'preview'
+          ? { tabId: tab.id, filePath: tab.filePath, viewMode: state.viewMode }
+          : null
+      }, 'reading_source_not_ready')
+    },
+  } : undefined)
 
   const handleDeleteSession = useCallback(async (sessionId: string) => {
     if (!databaseEnabled) {
@@ -1039,7 +1469,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       )}
 
       {/* Chat Content - 聊天保持外层滚动，阅读成果由页面内部接管滚动 */}
-      <div ref={chatContainerRef} hidden={panelView === 'artifacts'} style={loadingHistory ? { overflowAnchor: 'none' } : undefined} className={`flex-1 min-h-0 ${panelView === 'artifacts' ? 'hidden' : 'overflow-y-auto'} overflow-x-hidden min-w-0 bg-gm-surface ${panelView === 'chat' ? 'pb-32' : 'pb-0'}`}>
+      <div ref={chatContainerRef} hidden={panelView === 'artifacts'} style={{ ...(loadingHistory ? { overflowAnchor: 'none' } : {}), paddingBottom: panelView === 'chat' ? (fullscreenDragHandleProps ? (compactComposerHeight || 128) + REPLY_BOTTOM_GAP_PX : REPLY_BOTTOM_GAP_PX) : undefined }} className={`flex-1 min-h-0 ${panelView === 'artifacts' ? 'hidden' : 'overflow-y-auto'} overflow-x-hidden min-w-0 bg-gm-surface ${panelView === 'chat' ? '' : 'pb-0'}`}>
         {panelView === 'artifacts' ? null : panelView === 'reminders' ? (
           READING_REMINDER_FEATURE_AVAILABLE ? (
             <ReadingRemindersPanel
@@ -1068,7 +1498,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
                 {loadingHistory ? '加载中...' : '加载历史记录'}
               </button>
             )}
-            <AiAvatar size="empty" visualId={assistantVisualId} />
+            <AiAvatar size="empty" animated={aiPanelOpen && panelView === 'chat'} visualId={assistantVisualId} />
             <p className="text-body font-bold text-gm-text mb-1">开始对话</p>
             <p className="text-caption text-gm-text-secondary text-center leading-relaxed">
               选择文档中的文字，或直接提问
@@ -1121,6 +1551,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
                   role={msg.role}
                   content={msg.displayContent ?? msg.content}
                   isLast={i === visibleMessages.length - 1}
+                  animateAvatar={i === visibleMessages.length - 1 && aiPanelOpen && panelView === 'chat'}
                   streaming={streaming}
                   visualId={assistantVisualId}
                   sources={msg.sources}
@@ -1909,6 +2340,7 @@ export const ChatBubble = memo(function ChatBubble({
   content,
   isLast,
   streaming,
+  animateAvatar = true,
   visualId,
   sources,
   referencedSourceIds,
@@ -1926,6 +2358,7 @@ export const ChatBubble = memo(function ChatBubble({
   content: string
   isLast: boolean
   streaming: boolean
+  animateAvatar?: boolean
   visualId?: string | null
   sources?: ChatMessageSource[]
   referencedSourceIds?: SourceReferenceId[]
@@ -2014,7 +2447,7 @@ export const ChatBubble = memo(function ChatBubble({
       } : undefined}
     >
       {!isUser && (
-        <AiAvatar size="message" animated={isLatestAssistant} streaming={isAssistantStreaming} visualId={visualId} />
+        <AiAvatar size="message" animated={isLatestAssistant && animateAvatar} streaming={isAssistantStreaming} visualId={visualId} />
       )}
       <div className="group relative min-w-0 w-fit max-w-[80%]">
         <div
@@ -2323,7 +2756,7 @@ const ASSISTANT_MARKDOWN_COMPONENTS: Components = {
     )
   },
   blockquote: ({ children }) => (
-    <blockquote className="pl-3 border-l-3 border-gm-primary my-2 text-gm-text-secondary italic">
+    <blockquote className="pl-3 border-l-3 border-gm-primary my-2 text-gm-text-secondary">
       {children}
     </blockquote>
   ),

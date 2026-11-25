@@ -60,7 +60,11 @@ describe('streamFinalAnswer context overflow retry', () => {
   })
 
   it('does not retry when cancelled', async () => {
-    const chat = vi.fn().mockRejectedValue(new Error('context length exceeded'))
+    let cancelled = false
+    const chat = vi.fn(async () => {
+      cancelled = true
+      throw new Error('context length exceeded')
+    })
     const client: Pick<AiProvider, 'chat' | 'streamChat'> = {
       chat,
       streamChat: vi.fn(),
@@ -71,10 +75,22 @@ describe('streamFinalAnswer context overflow retry', () => {
       messages,
       streamEnabled: false,
       onUpdate: () => {},
-      isCancelled: () => true,
+      isCancelled: () => cancelled,
     })).rejects.toThrow('context length exceeded')
 
     expect(chat).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not issue a request when already cancelled', async () => {
+    const chat = vi.fn()
+    await expect(streamFinalAnswer({
+      client: { chat, streamChat: vi.fn() } as unknown as AiProvider,
+      messages,
+      streamEnabled: false,
+      onUpdate: () => {},
+      isCancelled: () => true,
+    })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(chat).not.toHaveBeenCalled()
   })
 })
 

@@ -10,11 +10,29 @@ const mocks = vi.hoisted(() => ({
   loadReadingMarksPage: vi.fn(),
   loadReadingArtifactsPage: vi.fn(),
   loadFocusedArtifact: vi.fn(),
+  openFileDialog: vi.fn(),
+  inspectWorkspaceRelinkCandidate: vi.fn(),
+  searchRelinkCandidates: vi.fn(),
+  prepareRelink: vi.fn(),
+  commitRelink: vi.fn(),
+  prepareBatch: vi.fn(),
+  commitBatch: vi.fn(),
 }))
 
 vi.mock('@/hooks/useTauri', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useTauri')>()),
   fileExists: mocks.fileExists,
+  openFileDialog: mocks.openFileDialog,
+  inspectWorkspaceRelinkCandidate: mocks.inspectWorkspaceRelinkCandidate,
+  searchRelinkCandidates: mocks.searchRelinkCandidates,
+}))
+
+vi.mock('@/services/readingArtifactCenter', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/readingArtifactCenter')>()),
+  prepareReadingRelink: mocks.prepareRelink,
+  commitReadingRelink: mocks.commitRelink,
+  prepareReadingRelinkBatch: mocks.prepareBatch,
+  commitReadingRelinkBatch: mocks.commitBatch,
 }))
 
 vi.mock('@/services/persistedFileAccess', async (importOriginal) => ({
@@ -45,6 +63,8 @@ vi.mock('@/services/agent/artifactCommands', async (importOriginal) => ({
 import { ReadingArtifactCenter } from '@/components/reading-artifacts/ReadingArtifactCenter'
 import { useReadingArtifactsStore } from '@/stores/readingArtifactsStore'
 import { useReadingMarksStore } from '@/stores/readingMarksStore'
+import { useEditorStore } from '@/stores/editorStore'
+import { useAppStore } from '@/stores/appStore'
 import { adaptAiReadingArtifact, adaptReadingMark } from '@/services/readingArtifactCenter'
 
 beforeEach(() => {
@@ -121,6 +141,13 @@ describe('ReadingArtifactCenter', () => {
     expect(open).not.toHaveBeenCalled()
   })
   beforeEach(() => {
+    mocks.openFileDialog.mockReset()
+    mocks.inspectWorkspaceRelinkCandidate.mockReset()
+    mocks.searchRelinkCandidates.mockReset()
+    mocks.prepareRelink.mockReset()
+    mocks.commitRelink.mockReset()
+    mocks.prepareBatch.mockReset()
+    mocks.commitBatch.mockReset()
     mocks.fileExists.mockReset().mockImplementation(async (path: string) => path.endsWith('A.md'))
     mocks.readRememberedFile.mockReset().mockResolvedValue('匿名原文\n\n第二段')
     mocks.navigateToReadingMark.mockReset().mockResolvedValue(true)
@@ -152,6 +179,214 @@ describe('ReadingArtifactCenter', () => {
       selectedId: null,
       anchorStatuses: {},
     })
+  })
+
+  it('失效批注需要选择文件并确认，取消不会写入', async () => {
+    mocks.fileExists.mockResolvedValue(false)
+    mocks.openFileDialog.mockResolvedValue('C:/anonymous/new.md')
+    const prepared = { kind: 'mark', id: readingMark.id, oldPath: readingMark.documentPath, expectedSnapshot: 'snapshot', candidatePath: 'C:/anonymous/new.md', candidate: { canonicalPath: 'canonical', displayPath: 'C:/anonymous/new.md', contentHash: 'hash', content: '匿名原文' }, quote: '匿名原文', anchor: readingMark.anchor }
+    mocks.prepareRelink.mockResolvedValue(prepared)
+    render(<ReadingArtifactCenter onOpenAiSource={vi.fn()} />)
+    const button = await screen.findByRole('button', { name: /A\.md · 来源文档不可用 · 重新关联/ })
+    fireEvent.click(button)
+    const dialog = screen.getByRole('dialog', { name: '重新关联来源' })
+    expect(within(dialog).getByRole('button', { name: '确认关联' })).toBeDisabled()
+    fireEvent.click(within(dialog).getByRole('button', { name: '选择 Markdown 文件' }))
+    await waitFor(() => expect(within(dialog).getByText(/原文位置已核验/)).toBeInTheDocument())
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(mocks.commitRelink).not.toHaveBeenCalled()
+    fireEvent.click(button)
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '选择 Markdown 文件' }))
+    await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('button', { name: '确认关联' })).toBeEnabled())
+    mocks.commitRelink.mockResolvedValue({ kind: 'mark', mark: { ...readingMark, documentPath: 'C:/anonymous/new.md', documentId: 'path:c:/anonymous/new.md' } })
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '确认关联' }))
+    await waitFor(() => expect(mocks.commitRelink).toHaveBeenCalledWith(prepared))
+    expect(useReadingMarksStore.getState().byDocumentId['path:c:/anonymous/new.md'][0].id).toBe(readingMark.id)
+  })
+
+  it('批量核对需要明确勾选成果才提交', async () => {
+    mocks.fileExists.mockResolvedValue(false)
+    mocks.openFileDialog.mockResolvedValue('C:/anonymous/new.md')
+    const prepared = { kind: 'mark', id: readingMark.id, oldPath: readingMark.documentPath, expectedSnapshot: 'snapshot', candidatePath: 'C:/anonymous/new.md', candidate: { canonicalPath: 'canonical', displayPath: 'C:/anonymous/new.md', contentHash: 'hash', content: '匿名原文' }, quote: '匿名原文', anchor: readingMark.anchor }
+    const group = { item: adaptReadingMark(readingMark), locations: [prepared] }
+    mocks.prepareRelink.mockResolvedValue(prepared)
+    mocks.prepareBatch.mockResolvedValue([group, {
+      item: { ...group.item, key: 'mark:unrecoverable', title: '无法匹配的批注' },
+      locations: [{ ...prepared, quote: '原引文仍然可见', anchor: null }],
+    }])
+    mocks.commitBatch.mockResolvedValue([{ kind: 'mark', mark: { ...readingMark, documentPath: 'C:/anonymous/new.md', documentId: 'path:c:/anonymous/new.md' } }])
+    render(<ReadingArtifactCenter onOpenAiSource={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: /A\.md · 来源文档不可用 · 重新关联/ }))
+    const dialog = screen.getByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '选择 Markdown 文件' }))
+    fireEvent.click(await within(dialog).findByRole('button', { name: '检查此旧文件的其他成果' }))
+    const checkbox = await within(dialog).findByRole('checkbox')
+    expect(within(dialog).getByRole('button', { name: '恢复选中成果' })).toBeDisabled()
+    expect(within(dialog).getByText('无法匹配的批注')).toBeInTheDocument()
+    expect(within(dialog).getByText('原引文仍然可见')).toBeInTheDocument()
+    expect(within(dialog).getAllByRole('checkbox')).toHaveLength(1)
+    fireEvent.click(within(dialog).getByRole('button', { name: '全选可恢复项' }))
+    expect(checkbox).toBeChecked()
+    fireEvent.click(within(dialog).getByRole('button', { name: '恢复选中成果' }))
+    await waitFor(() => expect(mocks.commitBatch).toHaveBeenCalledWith([group]))
+  })
+
+  it('目标存在未保存草稿时拒绝核对，并保留草稿', async () => {
+    mocks.fileExists.mockResolvedValue(false)
+    mocks.openFileDialog.mockResolvedValue('C:/anonymous/new.md')
+    const previousTabs = useEditorStore.getState().tabs
+    const draft = { id: 'draft', title: 'new.md', filePath: 'C:/anonymous/new.md', content: '未保存草稿', savedContent: '磁盘内容', originalContent: '磁盘内容', modified: true, pinned: false }
+    useEditorStore.setState({ tabs: [draft] })
+    try {
+      render(<ReadingArtifactCenter onOpenAiSource={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: /A\.md · 来源文档不可用 · 重新关联/ }))
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '选择 Markdown 文件' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('未保存的草稿')
+      expect(mocks.prepareRelink).not.toHaveBeenCalled()
+      expect(mocks.commitRelink).not.toHaveBeenCalled()
+      expect(useEditorStore.getState().tabs[0].content).toBe('未保存草稿')
+    } finally {
+      useEditorStore.setState({ tabs: previousTabs })
+    }
+  })
+
+  it('切离成果中心后忽略迟到的候选核对结果', async () => {
+    mocks.fileExists.mockResolvedValue(false)
+    mocks.openFileDialog.mockResolvedValue('C:/anonymous/new.md')
+    let finish!: (value: unknown) => void
+    mocks.prepareRelink.mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    const view = render(<ReadingArtifactCenter active onOpenAiSource={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: /A\.md · 来源文档不可用 · 重新关联/ }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '选择 Markdown 文件' }))
+    await waitFor(() => expect(mocks.prepareRelink).toHaveBeenCalled())
+    view.rerender(<ReadingArtifactCenter active={false} onOpenAiSource={vi.fn()} />)
+    await act(async () => { finish({ anchor: readingMark.anchor }); await Promise.resolve() })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(mocks.commitRelink).not.toHaveBeenCalled()
+  })
+
+  it('取消文件选择或读取失败后可以重新选择，未确认时不写入', async () => {
+    mocks.fileExists.mockResolvedValue(false)
+    mocks.openFileDialog.mockResolvedValueOnce(null).mockResolvedValueOnce('C:/anonymous/wrong.md').mockResolvedValueOnce('C:/anonymous/new.md')
+    mocks.prepareRelink.mockRejectedValueOnce(new Error('读取失败')).mockResolvedValueOnce({
+      kind: 'mark', id: readingMark.id, oldPath: readingMark.documentPath, expectedSnapshot: 'snapshot', candidatePath: 'C:/anonymous/new.md',
+      candidate: { canonicalPath: 'canonical', displayPath: 'C:/anonymous/new.md', contentHash: 'hash', content: '匿名原文' }, quote: '匿名原文', anchor: readingMark.anchor,
+    })
+    render(<ReadingArtifactCenter onOpenAiSource={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: /A\.md · 来源文档不可用 · 重新关联/ }))
+    const dialog = screen.getByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '选择 Markdown 文件' }))
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: '选择 Markdown 文件' })).toBeEnabled())
+    expect(mocks.prepareRelink).not.toHaveBeenCalled()
+    fireEvent.click(within(dialog).getByRole('button', { name: '选择 Markdown 文件' }))
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('读取失败')
+    fireEvent.click(within(dialog).getByRole('button', { name: '选择 Markdown 文件' }))
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: '确认关联' })).toBeEnabled())
+    expect(mocks.prepareRelink).toHaveBeenLastCalledWith(expect.objectContaining({ id: readingMark.id }), readingMark.documentPath, undefined, 'C:/anonymous/new.md')
+    expect(mocks.commitRelink).not.toHaveBeenCalled()
+  })
+
+  it('选择原路径仅恢复授权，不改写成果', async () => {
+    mocks.fileExists.mockResolvedValue(false)
+    mocks.openFileDialog.mockResolvedValue(readingMark.documentPath)
+    render(<ReadingArtifactCenter onOpenAiSource={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: /A\.md · 来源文档不可用 · 重新关联/ }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '选择 Markdown 文件' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /A\.md · 查看原文/ })).toBeEnabled())
+    expect(mocks.prepareRelink).not.toHaveBeenCalled()
+    expect(mocks.commitRelink).not.toHaveBeenCalled()
+  })
+
+  it('仅为带可信完整哈希的 AI 来源搜索授权工作区，并把选择交给现有核验流程', async () => {
+    const originalRoots = useAppStore.getState().workspaceRoots
+    const root = { id: 'workspace-anonymous', path: 'C:/anonymous', name: 'anonymous' }
+    useAppStore.setState({ workspaceRoots: [root] })
+    const contentHash = 'a'.repeat(64)
+    const sourceArtifact: ReadingArtifact = {
+      ...aiArtifact,
+      structuredContent: { ...aiArtifact.structuredContent as Record<string, unknown>, references: [{ kind: 'local', filePath: 'C:/anonymous/B.md', fileName: 'B.md', startLine: 1, endLine: 1 }] },
+      source: { filePath: 'C:/anonymous/B.md', fileName: 'B.md', contentHash, quote: '匿名原文', startLine: 1, endLine: 1 },
+    }
+    const results = {
+      files: [{ relativePath: 'moved/new.md', version: contentHash, matches: [] }],
+      tooLarge: 0, unreadable: 0, invalidUtf8: 0, scanLimited: false, resultsLimited: false, timedOut: false,
+    }
+    mocks.fileExists.mockResolvedValue(false)
+    mocks.loadReadingArtifactsPage.mockResolvedValue({ artifacts: [sourceArtifact], total: 1 })
+    mocks.searchRelinkCandidates.mockResolvedValue(results)
+    mocks.inspectWorkspaceRelinkCandidate
+      .mockResolvedValueOnce({ canonicalPath: 'C:/anonymous/moved/new.md', displayPath: 'C:/anonymous/moved/new.md', content: '已变化', contentHash: 'c'.repeat(64) })
+      .mockResolvedValue({ canonicalPath: 'C:/anonymous/moved/new.md', displayPath: 'C:/anonymous/moved/new.md', content: '匿名原文', contentHash })
+    mocks.prepareRelink.mockResolvedValue({ kind: 'ai', id: sourceArtifact.id, oldPath: 'C:/anonymous/A.md', candidatePath: 'C:/anonymous/moved/new.md', candidate: { canonicalPath: 'C:/anonymous/moved/new.md', displayPath: 'C:/anonymous/moved/new.md', content: '匿名原文', contentHash }, quote: '匿名原文', anchor: readingMark.anchor })
+    try {
+      render(<ReadingArtifactCenter onOpenAiSource={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: /AI · AI 解读/ }))
+      fireEvent.click(await screen.findByRole('button', { name: /B\.md · 来源文档不可用 · 重新关联/ }))
+      const dialog = screen.getByRole('dialog', { name: '重新关联来源' })
+      fireEvent.change(within(dialog).getByRole('combobox', { name: '选择搜索范围' }), { target: { value: root.id } })
+      fireEvent.click(within(dialog).getByRole('button', { name: '搜索相同版本' }))
+      await waitFor(() => expect(mocks.searchRelinkCandidates).toHaveBeenCalledWith(root.path, contentHash, expect.any(String), expect.any(AbortSignal)))
+      fireEvent.click(await within(dialog).findByRole('button', { name: 'moved/new.md · 选择并核对' }))
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent('候选文件在搜索后已变化')
+      expect(mocks.prepareRelink).not.toHaveBeenCalled()
+      fireEvent.click(within(dialog).getByRole('button', { name: 'moved/new.md · 选择并核对' }))
+      await waitFor(() => expect(mocks.inspectWorkspaceRelinkCandidate).toHaveBeenCalledWith(root.path, 'moved/new.md'))
+      await waitFor(() => expect(mocks.prepareRelink).toHaveBeenCalledWith(expect.objectContaining({ id: sourceArtifact.id }), 'C:/anonymous/B.md', expect.objectContaining({ startLine: 1, endLine: 1 }), 'C:/anonymous/moved/new.md'))
+      expect(within(dialog).getByRole('button', { name: '确认关联' })).toBeEnabled()
+      expect(mocks.commitRelink).not.toHaveBeenCalled()
+    } finally {
+      useAppStore.setState({ workspaceRoots: originalRoots })
+    }
+  })
+
+  it('取消候选搜索后丢弃迟到结果并保持手动重关联入口', async () => {
+    const originalRoots = useAppStore.getState().workspaceRoots
+    const root = { id: 'workspace-anonymous', path: 'C:/anonymous', name: 'anonymous' }
+    useAppStore.setState({ workspaceRoots: [root] })
+    const contentHash = 'b'.repeat(64)
+    const sourceArtifact: ReadingArtifact = {
+      ...aiArtifact,
+      structuredContent: { ...aiArtifact.structuredContent as Record<string, unknown>, references: [{ kind: 'local', filePath: 'C:/anonymous/B.md', fileName: 'B.md', startLine: 1, endLine: 1 }] },
+      source: { filePath: 'C:/anonymous/B.md', fileName: 'B.md', contentHash, quote: '匿名原文', startLine: 1, endLine: 1 },
+    }
+    const results = {
+      files: [{ relativePath: 'late.md', version: contentHash, matches: [] }],
+      tooLarge: 0, unreadable: 0, invalidUtf8: 0, scanLimited: false, resultsLimited: false, timedOut: false,
+    }
+    let finish!: (value: typeof results) => void
+    mocks.fileExists.mockResolvedValue(false)
+    mocks.loadReadingArtifactsPage.mockResolvedValue({ artifacts: [sourceArtifact], total: 1 })
+    mocks.searchRelinkCandidates.mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    try {
+      render(<ReadingArtifactCenter onOpenAiSource={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: /AI · AI 解读/ }))
+      fireEvent.click(await screen.findByRole('button', { name: /B\.md · 来源文档不可用 · 重新关联/ }))
+      const dialog = screen.getByRole('dialog', { name: '重新关联来源' })
+      fireEvent.click(within(dialog).getByRole('button', { name: '搜索相同版本' }))
+      await waitFor(() => expect(mocks.searchRelinkCandidates).toHaveBeenCalled())
+      fireEvent.click(within(dialog).getByRole('button', { name: '取消搜索' }))
+      await act(async () => { finish(results); await Promise.resolve() })
+      expect(within(dialog).queryByRole('button', { name: 'late.md · 选择并核对' })).toBeNull()
+      expect(within(dialog).getByRole('button', { name: '搜索相同版本' })).toBeEnabled()
+      expect(within(dialog).getByRole('button', { name: '选择 Markdown 文件' })).toBeEnabled()
+      expect(mocks.commitRelink).not.toHaveBeenCalled()
+    } finally {
+      useAppStore.setState({ workspaceRoots: originalRoots })
+    }
+  })
+
+  it('旧 AI 来源缺少完整哈希时保留手动选择且不启动推荐搜索', async () => {
+    mocks.fileExists.mockResolvedValue(false)
+    mocks.loadReadingMarksPage.mockReset().mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    mocks.loadReadingArtifactsPage.mockResolvedValue({ artifacts: [aiArtifact], total: 1 })
+    render(<ReadingArtifactCenter onOpenAiSource={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: /AI · AI 解读/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /A\.md · 来源文档不可用 · 重新关联/ }))
+    const dialog = screen.getByRole('dialog', { name: '重新关联来源' })
+    expect(within(dialog).getByText('此来源没有可信的完整文件版本，仍可手动选择文件核对。')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: '搜索相同版本' })).toBeNull()
+    expect(within(dialog).getByRole('button', { name: '选择 Markdown 文件' })).toBeEnabled()
+    expect(mocks.searchRelinkCandidates).not.toHaveBeenCalled()
   })
 
   it('serializes note saves and color changes while a write is pending', async () => {

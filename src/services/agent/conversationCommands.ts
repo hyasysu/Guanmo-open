@@ -1,5 +1,6 @@
 import {
   deleteChatSession,
+  loadChatMessages,
   loadRecentChatTurns,
   persistChatMessage,
   persistChatSession,
@@ -40,6 +41,13 @@ export async function persistConversationSession(
 
 export function loadRecentConversationTurns(offset: number, limit: number) {
   return loadRecentChatTurns(offset, limit)
+}
+
+export async function hasPersistedConversationTurn(sessionId: string, userId?: string, assistantId?: string): Promise<boolean> {
+  if (!userId || !assistantId) return false
+  const rows = await loadChatMessages(sessionId)
+  return rows.some((row) => row.id === userId && row.role === 'user')
+    && rows.some((row) => row.id === assistantId && row.role === 'assistant' && row.parent_id === userId)
 }
 
 export function deleteConversationSession(sessionId: string): Promise<void> {

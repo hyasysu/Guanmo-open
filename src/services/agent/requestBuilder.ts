@@ -9,10 +9,14 @@ import type { AgentRunRequest, AgentStep, RoutingDecision } from './types'
 export function buildRoutingAppContext(
   contextTags: ContextTag[] = [],
   hasRecentEditContext: boolean,
+  fileEvidenceComplete = false,
 ): AppContext {
   return {
     hasRecentEdit: hasRecentEditContext,
     hasOpenFile: contextTags.some((tag) => tag.type === 'file'),
+    hasFileAttachment: contextTags.some((tag) => tag.type === 'file' && Boolean(tag.filePath)),
+    hasFolderAttachment: contextTags.some((tag) => tag.type === 'folder' && Boolean(tag.folderPath)),
+    fileEvidenceComplete,
     hasSelection: contextTags.some((tag) => tag.type === 'selection'),
     hasContextTags: contextTags.length > 0,
   }

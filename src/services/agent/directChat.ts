@@ -1,5 +1,5 @@
 import type { ChatResponse, ChatToolCall, ModelMessage } from '@/services/ai/types'
-import { estimateModelTokens, markCurrentTurnStart } from '@/services/ai/contextBudget'
+import { estimateModelTokens, preserveCurrentTurn } from '@/services/ai/contextBudget'
 import { streamChatResponse, type StreamAnswerOptions } from '@/services/aiChatFlow'
 import { createSourceReferenceRegistry, type SourceReferenceRegistry } from '@/services/ai/sourceReferences'
 import { executeTool, initAgent, prepareAgentToolResultForModel, type ToolExecutionResult } from './executor'
@@ -28,6 +28,7 @@ export interface DirectChatMetric {
 
 const metrics: DirectChatMetric[] = []
 export function recordDirectChatMetric(metric: DirectChatMetric): void {
+  if (!import.meta.env.DEV) return
   metrics.push(metric)
   if (metrics.length > 200) metrics.shift()
 }
@@ -37,6 +38,7 @@ interface DirectChatOptions extends StreamAnswerOptions {
   startedAt?: number
   query: string
   enabled: boolean
+  preferFileEvidence?: boolean
   workspacePath: string | null
   prefetchedMemory?: AgentRunRequest['prefetchedMemory']
   sourceRegistry?: SourceReferenceRegistry
@@ -82,7 +84,7 @@ export async function streamDirectChat(options: DirectChatOptions): Promise<void
     if (cancelled()) return
     if (options.enabled && !unsupportedClients.has(options.client)) initAgent()
     const names = options.enabled && !unsupportedClients.has(options.client)
-      ? qualifyCoreReadTools(options.query, eligibility()) : []
+      ? qualifyCoreReadTools(options.query, eligibility()).filter(name => !options.preferFileEvidence || name !== 'search_knowledge') : []
     const tools = getToolsForLLM(names).map(tool => ({ ...tool, function: { ...tool.function,
       description: tool.function.name === 'search_memory'
         ? '检索已确认的个人或当前项目长期记忆。个人或项目事实、偏好或选择缺少依据时优先使用；个人建议或计划可按需使用。纯知识问答无需检索。'
@@ -91,8 +93,7 @@ export async function streamDirectChat(options: DirectChatOptions): Promise<void
     const messages: ModelMessage[] = tools.length
       ? [...options.messages.slice(0, -1), { role: 'user', content: CORE_INSTRUCTION }, ...options.messages.slice(-1)] : options.messages
     // Keep this turn's native call/result group atomic during overflow recovery.
-    const currentQuestion = [...options.messages].reverse().find(message => message.role === 'user')
-    if (currentQuestion) markCurrentTurnStart(currentQuestion)
+    preserveCurrentTurn(options.messages)
     metric.schemaEstimatedTokens = tools.length ? estimateModelTokens(JSON.stringify(tools) + CORE_INSTRUCTION) : 0
     let response: ChatResponse
     try {

@@ -53,6 +53,7 @@ export function toRagSources(results: SearchResult[]) {
     score: result.score,
     startLine: result.chunk.startLine,
     endLine: result.chunk.endLine,
+    contentHash: result.chunk.contentHash,
   }))
 }
 
@@ -65,6 +66,7 @@ function toLocalChatMessageSources(sources: ReturnType<typeof toRagSources>): Ch
     heading: source.heading,
     startLine: source.startLine,
     endLine: source.endLine,
+    ...(source.contentHash ? { contentHash: source.contentHash } : {}),
   }))
 }
 
@@ -299,6 +301,8 @@ export async function streamChatResponse(options: StreamAnswerOptions): Promise<
   }
 
   return withContextOverflowRecovery(options.messages, sendOnce, {
+    contextWindow: options.client.contextWindow,
+    tools: options.tools,
     isCancelled: () => options.isCancelled() || Boolean(options.signal?.aborted),
     onRetry: () => {
       if (hasPublishedContent) options.onUpdate('')

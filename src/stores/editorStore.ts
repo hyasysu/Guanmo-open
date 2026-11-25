@@ -35,6 +35,7 @@ export interface RecentFile {
 
 export type ViewMode = 'edit' | 'preview' | 'edit-preview' | 'dual-preview' | 'diff-preview'
 export type RevealSurface = 'editor' | 'preview'
+type RevealMatch = { column: number; text: string; content?: string }
 type PrewarmableViewMode = Exclude<ViewMode, 'edit'>
 
 export interface ViewModeUsageStat {
@@ -66,7 +67,7 @@ interface EditorState {
   recentFiles: RecentFile[]
   favorites: string[]
   readingPositions: Record<string, ReadingPosition>
-  pendingReveal: { tabId: string; startLine: number; endLine?: number; surface: RevealSurface } | null
+  pendingReveal: { tabId: string; startLine: number; endLine?: number; surface: RevealSurface; match?: RevealMatch } | null
   previewSwitchingTabId: string | null
 
   openTab: (tab: Tab) => void
@@ -103,7 +104,7 @@ interface EditorState {
   togglePinTab: (id: string) => void
   renameFilePath: (oldPath: string, newPath: string, newName: string) => void
   saveTabAs: (id: string, filePath: string, title: string, content: string) => void
-  requestReveal: (tabId: string, startLine: number, endLine?: number, surface?: RevealSurface) => void
+  requestReveal: (tabId: string, startLine: number, endLine?: number, surface?: RevealSurface, match?: RevealMatch) => void
   clearPendingReveal: () => void
   flushReadingPositions: (positions: Record<string, ReadingPosition>) => void
 }
@@ -602,8 +603,8 @@ export const useEditorStore = create<EditorState>()(
         get().addRecentFile(filePath, title)
       },
 
-      requestReveal: (tabId, startLine, endLine, surface = 'editor') => set({
-        pendingReveal: { tabId, startLine, endLine, surface },
+      requestReveal: (tabId, startLine, endLine, surface = 'editor', match) => set({
+        pendingReveal: { tabId, startLine, endLine, surface, ...(match && { match }) },
       }),
 
       clearPendingReveal: () => set({ pendingReveal: null }),

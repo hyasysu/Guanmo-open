@@ -44,6 +44,9 @@ export interface AppContext {
   hasOpenFile?: boolean
   hasSelection?: boolean
   hasContextTags?: boolean
+  hasFileAttachment?: boolean
+  hasFolderAttachment?: boolean
+  fileEvidenceComplete?: boolean
   hasRecentEdit?: boolean
   currentFilePath?: string
 }
@@ -157,18 +160,29 @@ export function isReminderCreationIntent(query: string): boolean {
 export type SelectionRequestKind = 'none' | 'fast' | 'context' | 'explicit_lookup'
 
 const SELECTION_EXPLICIT_LOOKUP_PATTERN = /(搜索|检索|查询|知识库|本地文档|读取文件|查看文件|打开文件|查看全文|阅读全文|全文内容|上下文|前后文|附近内容|周围内容)/i
-const SELECTION_CONTEXT_LOOKUP_PATTERN = /(上下文|前后文|附近内容|周围内容)/i
-const SELECTION_CONTEXT_RISK_PATTERN = /(为什么|为何|怎么|如何|原因|理由|推导|证明|怎么算|哪里错|错在哪|是否正确|对不对|区别|对比|不同|联系|关系|改进|优化|改成)/i
+const SELECTION_CONTEXT_LOOKUP_PATTERN = /(上下文|前后文|上文|下文|附近内容|周围内容)/i
 const SELECTION_QUESTION_PATTERN = /(为什么|为何|怎么|如何|原因|理由|推导|证明|怎么算|哪里错|错在哪|是否正确|对不对|区别|对比|不同|联系|关系)/i
 const SELECTION_FAST_PATTERN = /(总结|翻译|润色|改写|解释|说明|分析|整理|提炼|格式化|概述|归纳|含义|意思)/i
 const DOCUMENT_REWRITE_PATTERN = /(改写|润色|优化|重写|覆写|替换|写回|调整(?:结构|层级|语气|措辞|格式)?|扩写|缩写|精简|压缩|续写|格式化|优化\s*Markdown|Markdown\s*格式|标题层级|保留原意|语气|措辞|更(?:正式|自然|简洁|清晰|学术|口语|严谨|流畅)|改成|改为)/i
 const LOCAL_RESEARCH_PATTERN = /(研究|调研|综述|梳理|归纳|综合|对比|比较|分析).*(知识库|本地(?:知识|文档|资料)|文档库|资料库|笔记库|我的(?:文档|笔记|资料)|资料里|笔记里|文档里|已有资料|本地资料|本地知识库)|(?:知识库|本地(?:知识|文档|资料)|文档库|资料库|笔记库|我的(?:文档|笔记|资料)|资料里|笔记里|文档里|已有资料|本地资料|本地知识库).*(研究|调研|综述|梳理|归纳|综合|对比|比较|分析|有没有|是否|哪些|如何|为什么|结论|观点|证据)|(?:根据|基于|结合).*(知识库|本地(?:知识|文档|资料)|文档库|资料库|笔记库|我的(?:文档|笔记|资料)|已有资料|本地资料|本地知识库).*(回答|分析|归纳|综合|对比|比较|判断|说明)|资料里有没有|笔记里有没有|文档里有没有|根据知识库|结合我的笔记|结合我的资料/i
 const TOPIC_RESEARCH_PATTERN = /^(?:(?:请|帮我|麻烦)(?:先)?\s*)?(?:研究一下|调研一下|做个研究|做一份研究|做个调研|做一份调研|综述一下|梳理一下|归纳一下|综合分析一下|研究|调研|综述|梳理|归纳|综合分析)[\s：:，,]*(.+)$/i
 const SCOPED_TEXT_TARGET_PATTERN = /^(?:这个|这份|这篇|这段|当前|本轮|选中|上述|上面|以下|该(?:文件|文档|笔记|文章|内容|文本|选区))/i
-const SECTION_READING_PATTERN = /(本节|这一节|该节|当前章节|这个章节|该章节|章节内容|标题下|这个标题|该标题|本小节|这一小节|当前小节)/i
+const SECTION_SCOPE = /本节|这一节|该节|当前章节|这个章节|该章节|章节内容|标题下|本小节|这一小节|当前小节/.source
+const TITLE_SCOPE = /这个标题|该标题/.source
+const SECTION_READING_PATTERN = new RegExp(`${SECTION_SCOPE}|${TITLE_SCOPE}`)
+const READ_ACTION = /读取|阅读|查看|看看|读一下|看一下|结合|根据|参考|对比|比较|分析|总结|概括|归纳|梳理/.source
+const READ_ACTION_PREFIX = /(?<!(?:不要|不用|无需|不必|禁止|别)\s*(?:先\s*)?)/.source
+const READ_ACTION_SUFFIX = /\s*(?:一下|下)?\s*/.source
+const DEFINITION_SUFFIX = /(?:的)?(?:怎样理解|是什么意思|什么意思|指什么|指的是|含义)/.source
+const EXPLICIT_SELECTION_READ_PATTERN = new RegExp(
+  `${READ_ACTION_PREFIX}(?:${READ_ACTION})${READ_ACTION_SUFFIX}(?:前后文|上文|下文|附近内容|周围内容|上下文)(?!${DEFINITION_SUFFIX}|对象|变量|参数)`,
+)
+const EXPLICIT_SECTION_READ_PATTERN = new RegExp(
+  `${READ_ACTION_PREFIX}(?:${READ_ACTION}|解释|讲解)${READ_ACTION_SUFFIX}(?:(?:${SECTION_SCOPE})|(?:${TITLE_SCOPE})(?:下|的(?:正文|内容|章节)|对应的?(?:正文|内容|章节)))(?!${DEFINITION_SUFFIX})`,
+)
 
 export function isSectionReadingIntent(query: string, context: AppContext = {}): boolean {
-  return Boolean(context.hasSelection) && SECTION_READING_PATTERN.test(query.trim())
+  return Boolean(context.hasSelection) && EXPLICIT_SECTION_READ_PATTERN.test(query)
 }
 
 function isTopicResearchIntent(query: string): boolean {
@@ -186,25 +200,44 @@ export function isLocalResearchIntent(query: string): boolean {
 /** Product-library shorthand plus a lookup action; a bare “库” is not sufficient. */
 export function isKnowledgeLookupIntent(query: string): boolean {
   const text = query.trim()
+  if (isLocalAttachmentComparison(text)) return true
   return /^(?:(?:请|帮我|麻烦)(?:先)?\s*)?(?:看看|查看|查查|查找|查询|搜索|检索|找找)(?:一下)?\s*(?:在|从)?(?:库里(?:面)?|库中).+/.test(text)
     || /^(?:(?:请|帮我|麻烦)(?:先)?\s*)?(?:在|从)?(?:库里(?:面)?|库中).*(?:有没有|是否有|有无|查询|搜索|检索|查找|找找).+/.test(text)
 }
 
 export function isDocumentRewriteIntent(query: string): boolean {
   const normalized = query.trim()
-  return !isTopicResearchIntent(normalized) && DOCUMENT_REWRITE_PATTERN.test(normalized)
+  return !isTopicResearchIntent(normalized) && !isExplanatoryWhyQuestion(normalized) && DOCUMENT_REWRITE_PATTERN.test(normalized)
+}
+
+function isExplanatoryWhyQuestion(query: string): boolean {
+  return /^(为什么|为何)/.test(query) && !/(?:请|帮我|替我|麻烦)(?:把|将)?[^。！？!?]*(?:改写|修改|替换|改成|改为|写回|润色)/.test(query)
 }
 
 const FILE_SUMMARY_PATTERN = /(?:总结|概述|归纳|梳理|提炼|结构化总结).*(?:文件|文档|笔记|文章|这篇|这个文件|内容)|(?:文件|文档|笔记|文章|这篇|这个文件).*(?:总结|概述|归纳|梳理|提炼|结构化总结)|AI\s*总结该文件/i
 
 export function isFileSummaryIntent(query: string, context: AppContext = {}): boolean {
-  return Boolean(context.hasContextTags) && FILE_SUMMARY_PATTERN.test(query.trim())
+  const selectionOnly = Boolean(context.hasSelection)
+    && !context.hasFileAttachment
+    && !context.hasFolderAttachment
+  return Boolean(context.hasContextTags)
+    && (!selectionOnly || isExplicitFullFileReadIntent(query))
+    && FILE_SUMMARY_PATTERN.test(query.trim())
+}
+
+export function isExplicitFullFileReadIntent(query: string): boolean {
+  return /(?:全文|全文档|整篇|整份(?:文件|文档)|整个(?:文件|文档)|通篇|全部内容|完整(?:文件|文档|文章|内容))/.test(query.trim())
 }
 
 const WEB_COMPARISON_PATTERN = /(联网|上网|网上|互联网|web|Web|外部资料|网上资料|官网|官方|最新|最近|现在|当前|实时|新闻|资料更新|是否过时|过时|验证|核对|对照|对比).*(知识库|本地|笔记|资料|文档|已有资料|我的资料|网上|外部|官网|官方|最新|现在|当前)|(?:知识库|本地|笔记|资料|文档|已有资料|我的资料).*(联网|上网|网上|互联网|web|Web|外部资料|网上资料|官网|官方|最新|最近|现在|当前|实时|资料更新|是否过时|过时|验证|核对|对照|对比)|和网上.*(对比|对照|验证|核对)|跟网上.*(对比|对照|验证|核对)|联网验证|网上验证|外部验证|官网验证|查官网|看官网|最新资料|网上资料|外部资料|是否过时/i
 
+function isLocalAttachmentComparison(query: string): boolean {
+  return /附件/.test(query) && /知识库/.test(query) && /比较|对比|对照|核对/.test(query)
+    && !/联网|上网|网上|互联网|\bweb\b|外部|官网|官方|新闻|实时/i.test(query)
+}
+
 export function isWebComparisonIntent(query: string): boolean {
-  return WEB_COMPARISON_PATTERN.test(query.trim())
+  return !isLocalAttachmentComparison(query) && WEB_COMPARISON_PATTERN.test(query.trim())
 }
 
 /**
@@ -212,10 +245,10 @@ export function isWebComparisonIntent(query: string): boolean {
  */
 export function classifySelectionRequest(query: string, context: AppContext = {}): SelectionRequestKind {
   if (!context.hasSelection) return 'none'
-  if (isSectionReadingIntent(query, context)) return 'context'
+  if (SECTION_READING_PATTERN.test(query)) return 'context'
   if (SELECTION_CONTEXT_LOOKUP_PATTERN.test(query)) return 'context'
   if (SELECTION_EXPLICIT_LOOKUP_PATTERN.test(query) || isKnowledgeLookupIntent(query)) return 'explicit_lookup'
-  if (SELECTION_CONTEXT_RISK_PATTERN.test(query) && !isDocumentRewriteIntent(query)) return 'context'
+  if (SELECTION_QUESTION_PATTERN.test(query) && !isDocumentRewriteIntent(query)) return 'fast'
   if (SELECTION_FAST_PATTERN.test(query)) return 'fast'
   return 'none'
 }
@@ -306,10 +339,6 @@ function scoreCapability(
     score += 1
     signals.push('context:open_file')
   }
-  if (capability === 'file_read' && context.hasContextTags && !context.hasSelection && /(总结|解释|分析|概述|归纳|这篇|这个文件|文章|全文|内容)/.test(query)) {
-    score += 2
-    signals.push('context:tagged_file_read')
-  }
   if (capability === 'file_read' && isFileSummaryIntent(query, context)) {
     score += 4
     signals.push('classifier:file_summary')
@@ -321,6 +350,10 @@ function scoreCapability(
   if (capability === 'file_write' && isTopicResearchIntent(query)) {
     score = 0
     signals.push('classifier:topic_research_not_write')
+  }
+  if (capability === 'file_write' && isExplanatoryWhyQuestion(query.trim())) {
+    score = 0
+    signals.push('classifier:explanatory_question_not_write')
   }
   if (capability === 'memory' && context.hasContextTags && score > 0) {
     score += 1
@@ -364,7 +397,7 @@ function scoreCapability(
       || (context.hasSelection && isDocumentRewriteIntent(query) && /(上下文|前后文|附近|周围|结合|结构|标题层级|逻辑|衔接)/i.test(query))
     )
   ) {
-    score = 4
+    score = isSectionReadingIntent(query, context) || EXPLICIT_SELECTION_READ_PATTERN.test(query) ? 4 : 2
     signals.push(`context:selection_${selectionRequestKind}`)
   }
 

@@ -2,6 +2,8 @@ import { getDatabase, isDatabaseReady } from './db'
 import { artifactOrganizationClause, type ArtifactOrganizationFilter } from './artifactOrganization'
 import {
   decodeReadingArtifact,
+  getEffectiveReadingArtifactSource,
+  getReadingArtifactReferences,
   type ReadingArtifact,
   type ReadingArtifactRow,
 } from './readingArtifacts'
@@ -17,6 +19,8 @@ import {
   listArtifactDocuments,
   type ReadingArtifactItemType,
 } from '@/services/readingArtifactCenter'
+import { isSameFilePath, normalizeFilePath } from '@/services/pathIdentity'
+import { workspaceRelativePath } from '@/services/workspaceIdentity'
 
 export type ReadingArtifactCenterView = 'recent' | 'detail'
 export type ReadingArtifactCenterSort = 'time' | 'source'
@@ -132,13 +136,86 @@ function artifactSearchClause(query: string, params: unknown[]): string {
 function documentClause(documentPath: string | null | undefined, field: string): { sql: string; params: unknown[] } {
   if (!documentPath) return { sql: '', params: [] }
   return {
-    sql: `lower(replace(${field}, '\\\\', '/')) = lower(replace($DOCUMENT_PATH, '\\\\', '/'))`,
+    sql: `lower(replace(${field}, '\\', '/')) = lower(replace($DOCUMENT_PATH, '\\', '/'))`,
     params: [documentPath],
   }
 }
 
+function relinkJson(alias: string): string {
+  return `CASE WHEN json_valid(${alias}.structured_content) THEN ${alias}.structured_content ELSE '{}' END`
+}
+
+function effectiveSource(alias: string, field: 'filePath' | 'fileName'): string {
+  const raw = field === 'filePath' ? 'source_file_path' : 'source_file_name'
+  const json = relinkJson(alias)
+  return `(CASE WHEN json_type(${json}, '$.sourceRelinkProjection.references') = 'array' THEN json_extract(${json}, '$.sourceRelinkProjection.source.${field}') ELSE ${alias}.${raw} END)`
+}
+
+function effectiveReferences(alias: string): string {
+  const json = relinkJson(alias)
+  return `(CASE WHEN json_type(${json}, '$.sourceRelinkProjection.references') = 'array'
+    THEN json_extract(${json}, '$.sourceRelinkProjection.references')
+    ELSE (SELECT json_group_array(json(ref)) FROM (
+      SELECT value AS ref FROM json_each(${json}, '$.references')
+      WHERE type = 'object' AND (json_extract(value, '$.kind') <> 'local' OR (
+        NULLIF(trim(json_extract(value, '$.filePath')), '') IS NOT NULL
+        AND NULLIF(trim(json_extract(value, '$.fileName')), '') IS NOT NULL
+        AND json_type(value, '$.startLine') = 'integer' AND json_type(value, '$.endLine') = 'integer'
+        AND json_extract(value, '$.startLine') > 0 AND json_extract(value, '$.endLine') >= json_extract(value, '$.startLine')))
+      UNION ALL
+      SELECT json_object('kind', 'local', 'filePath', json_extract(value, '$.filePath'), 'fileName', json_extract(value, '$.filePath'), 'startLine', json_extract(value, '$.startLine'), 'endLine', json_extract(value, '$.endLine'))
+      FROM json_each(${json}, '$.originalSelections') WHERE type = 'object'
+        AND json_type(value, '$.title') = 'text' AND json_type(value, '$.text') = 'text' AND length(json_extract(value, '$.text')) > 0
+        AND json_type(value, '$.truncated') IN ('true', 'false') AND json_type(value, '$.previewOnly') IN ('true', 'false')
+        AND NULLIF(trim(json_extract(value, '$.filePath')), '') IS NOT NULL
+        AND json_type(value, '$.startLine') = 'integer' AND json_type(value, '$.endLine') = 'integer'
+        AND json_extract(value, '$.startLine') > 0 AND json_extract(value, '$.endLine') >= json_extract(value, '$.startLine')
+    )) END)`
+}
+
 function sourceOrderExpression(tableAlias: string): string {
-  return `COALESCE(${tableAlias}.source_start_line, (SELECT MIN(CAST(json_extract(value, '$.startOffset') AS INTEGER)) FROM json_each(CASE WHEN json_valid(${tableAlias}.structured_content) THEN ${tableAlias}.structured_content ELSE '{}' END, '$.references') WHERE json_extract(value, '$.kind') = 'local'), 9223372036854775807)`
+  const json = relinkJson(tableAlias)
+  return `COALESCE(CASE WHEN json_type(${json}, '$.sourceRelinkProjection.references') = 'array' THEN json_extract(${json}, '$.sourceRelinkProjection.source.startLine') ELSE ${tableAlias}.source_start_line END, (SELECT MIN(CAST(json_extract(value, '$.startLine') AS INTEGER)) FROM json_each(${effectiveReferences(tableAlias)}) WHERE json_extract(value, '$.kind') = 'local'), 9223372036854775807)`
+}
+
+/** 查询指定旧路径的全部成果，不受界面筛选和分页影响。 */
+export async function loadReadingArtifactsForRelink(oldPath: string): Promise<{ marks: ReadingMark[]; artifacts: ReadingArtifact[] }> {
+  if (!oldPath.trim()) throw new Error('旧来源路径不能为空')
+  if (!isDatabaseReady()) throw new Error('数据库尚未就绪')
+  const db = getDatabase()
+  const pathEquals = (field: string) => {
+    const value = `lower(replace(trim(${field}), '\\', '/'))`
+    const withoutPrefix = `(CASE WHEN substr(${value}, 1, 8) = '//?/unc/' THEN '/' || substr(${value}, 9) WHEN substr(${value}, 1, 4) = '//?/' THEN substr(${value}, 5) ELSE ${value} END)`
+    return `replace(replace(replace(${withoutPrefix}, '//', '/'), '//', '/'), '//', '/') LIKE $1 ESCAPE '!'`
+  }
+  const normalizedPath = normalizeFilePath(oldPath)
+  // SQLite lower() 只折叠 ASCII；对有大小写的非 ASCII 字符先宽匹配，再按相同路径规则精确筛选。
+  const pathPattern = normalizedPath.split('/').map((segment) => Array.from(segment).some((char) => char.codePointAt(0)! > 127 && (char.toUpperCase() !== char.toLowerCase() || /\p{M}/u.test(char)))
+    ? '%'
+    : segment.replace(/[!%_]/g, '!$&')).join('/')
+  const [markRows, artifactRows] = await Promise.all([
+    db.select<Record<string, unknown>>(`SELECT * FROM reading_marks WHERE ${pathEquals('document_path')} ORDER BY id`, [pathPattern]),
+    db.select<ReadingArtifactRow>(`SELECT * FROM reading_artifacts WHERE ${pathEquals(effectiveSource('reading_artifacts', 'filePath'))} OR EXISTS (SELECT 1 FROM json_each(${effectiveReferences('reading_artifacts')}) WHERE json_extract(value, '$.kind') = 'local' AND ${pathEquals("json_extract(value, '$.filePath')")}) ORDER BY id`, [pathPattern]),
+  ])
+  return {
+    marks: markRows.map(decodeReadingMarkRow).filter((mark) => isSameFilePath(mark.documentPath, oldPath)),
+    artifacts: artifactRows.map(decodeReadingArtifact).filter((artifact) => isSameFilePath(getEffectiveReadingArtifactSource(artifact)?.filePath, oldPath)
+      || getReadingArtifactReferences(artifact).some((ref) => ref.kind === 'local' && isSameFilePath(ref.filePath, oldPath))),
+  }
+}
+
+export async function loadWorkspaceRelinkPaths(oldRoot: string): Promise<string[]> {
+  if (!isDatabaseReady()) throw new Error('数据库尚未就绪')
+  const db = getDatabase()
+  const rows = await db.select<{ path: string | null }>(`SELECT document_path AS path FROM reading_marks
+    UNION SELECT ${effectiveSource('reading_artifacts', 'filePath')} AS path FROM reading_artifacts
+    UNION SELECT json_extract(value, '$.filePath') AS path FROM reading_artifacts, json_each(${effectiveReferences('reading_artifacts')}) WHERE json_extract(value, '$.kind') = 'local'`)
+  const unique = new Map<string, string>()
+  for (const row of rows) {
+    if (!row.path || !workspaceRelativePath(oldRoot, row.path)) continue
+    unique.set(normalizeFilePath(row.path), row.path)
+  }
+  return [...unique.values()]
 }
 
 async function loadPageFromDatabase(options: ReadingArtifactCenterPageOptions): Promise<ReadingArtifactCenterPage> {
@@ -152,30 +229,30 @@ async function loadPageFromDatabase(options: ReadingArtifactCenterPageOptions): 
   const artifactWhere = [artifactTypeClause(options.types, artifactParams), "reading_artifacts.status = 'active'"]
   if (options.view === 'detail' && independentFor(options)) {
     markWhere.push('0 = 1')
-    artifactWhere.push("source_file_path IS NULL AND source_file_name IS NULL AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(reading_artifacts.structured_content) THEN reading_artifacts.structured_content ELSE '{}' END, '$.references') WHERE json_extract(value, '$.kind') = 'local')")
+    artifactWhere.push(`${effectiveSource('reading_artifacts', 'filePath')} IS NULL AND ${effectiveSource('reading_artifacts', 'fileName')} IS NULL AND NOT EXISTS (SELECT 1 FROM json_each(${effectiveReferences('reading_artifacts')}) WHERE json_extract(value, '$.kind') = 'local')`)
   }
   const documentPath = documentPathFor(options)
   const documentFileName = documentFileNameFor(options)
   const markDoc = documentClause(documentPath, 'reading_marks.document_path')
-  const artifactDoc = documentClause(documentPath, 'reading_artifacts.source_file_path')
+  const artifactDoc = documentClause(documentPath, effectiveSource('reading_artifacts', 'filePath'))
   if (markDoc.sql) {
     markWhere.push(markDoc.sql.replace('$DOCUMENT_PATH', `$${markParams.length + 1}`))
     markParams.push(...markDoc.params)
   }
   if (artifactDoc.sql) {
     const pathParam = artifactParams.length + 1
-    let documentMatch = `(${artifactDoc.sql.replace('$DOCUMENT_PATH', `$${pathParam}`)} OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(reading_artifacts.structured_content) THEN reading_artifacts.structured_content ELSE '{}' END, '$.references') WHERE json_extract(value, '$.kind') = 'local' AND lower(replace(json_extract(value, '$.filePath'), '\\\\', '/')) = lower(replace($${pathParam}, '\\\\', '/'))))`
+    let documentMatch = `(${artifactDoc.sql.replace('$DOCUMENT_PATH', `$${pathParam}`)} OR EXISTS (SELECT 1 FROM json_each(${effectiveReferences('reading_artifacts')}) WHERE json_extract(value, '$.kind') = 'local' AND lower(replace(json_extract(value, '$.filePath'), '\\', '/')) = lower(replace($${pathParam}, '\\', '/'))))`
     artifactParams.push(...artifactDoc.params)
     if (documentFileName) {
       const fileNameParam = artifactParams.length + 1
-      documentMatch = `(${documentMatch} OR (reading_artifacts.source_file_path IS NULL AND reading_artifacts.source_file_name = $${fileNameParam}) OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(reading_artifacts.structured_content) THEN reading_artifacts.structured_content ELSE '{}' END, '$.references') WHERE json_extract(value, '$.kind') = 'local' AND NULLIF(trim(json_extract(value, '$.filePath')), '') IS NULL AND json_extract(value, '$.fileName') = $${fileNameParam}))`
+      documentMatch = `(${documentMatch} OR (${effectiveSource('reading_artifacts', 'filePath')} IS NULL AND ${effectiveSource('reading_artifacts', 'fileName')} = $${fileNameParam}) OR EXISTS (SELECT 1 FROM json_each(${effectiveReferences('reading_artifacts')}) WHERE json_extract(value, '$.kind') = 'local' AND NULLIF(trim(json_extract(value, '$.filePath')), '') IS NULL AND json_extract(value, '$.fileName') = $${fileNameParam}))`
       artifactParams.push(documentFileName)
     }
     artifactWhere.push(documentMatch)
   }
   if (documentFileName && !documentPath) {
     const fileNameParam = artifactParams.length + 1
-    artifactWhere.push(`((reading_artifacts.source_file_path IS NULL AND reading_artifacts.source_file_name = $${fileNameParam}) OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(reading_artifacts.structured_content) THEN reading_artifacts.structured_content ELSE '{}' END, '$.references') WHERE json_extract(value, '$.kind') = 'local' AND NULLIF(trim(json_extract(value, '$.filePath')), '') IS NULL AND json_extract(value, '$.fileName') = $${fileNameParam}))`)
+    artifactWhere.push(`((${effectiveSource('reading_artifacts', 'filePath')} IS NULL AND ${effectiveSource('reading_artifacts', 'fileName')} = $${fileNameParam}) OR EXISTS (SELECT 1 FROM json_each(${effectiveReferences('reading_artifacts')}) WHERE json_extract(value, '$.kind') = 'local' AND NULLIF(trim(json_extract(value, '$.filePath')), '') IS NULL AND json_extract(value, '$.fileName') = $${fileNameParam}))`)
     artifactParams.push(documentFileName)
   }
   const markSearch = markSearchClause(query, markParams)
@@ -202,7 +279,7 @@ async function loadPageFromDatabase(options: ReadingArtifactCenterPageOptions): 
   const mappedArtifacts = artifactRows.map(decodeReadingArtifact)
   const merged = [
     ...mappedMarks.map((mark) => ({ kind: 'mark' as const, value: mark, key: `mark:${mark.id}`, createdAt: mark.createdAt, source: mark.anchor.startOffset })),
-    ...mappedArtifacts.map((artifact) => ({ kind: 'artifact' as const, value: artifact, key: `ai:${artifact.id}`, createdAt: artifact.createdAt, source: artifact.source?.startLine ?? Number.MAX_SAFE_INTEGER })),
+    ...mappedArtifacts.map((artifact) => ({ kind: 'artifact' as const, value: artifact, key: `ai:${artifact.id}`, createdAt: artifact.createdAt, source: getEffectiveReadingArtifactSource(artifact)?.startLine ?? Number.MAX_SAFE_INTEGER })),
   ].sort((left, right) => {
     if (options.sort === 'source') return left.source - right.source || left.createdAt - right.createdAt || left.key.localeCompare(right.key)
     return right.createdAt - left.createdAt || left.key.localeCompare(right.key)
@@ -226,7 +303,7 @@ async function loadPageFallback(options: ReadingArtifactCenterPageOptions): Prom
   const artifactPage = artifactPageResult ?? { artifacts: [], total: 0 }
   const merged = [
     ...marks.map((mark) => ({ kind: 'mark' as const, value: mark, key: `mark:${mark.id}`, createdAt: mark.createdAt, source: mark.anchor.startOffset })),
-    ...artifactPage.artifacts.map((artifact) => ({ kind: 'artifact' as const, value: artifact, key: `ai:${artifact.id}`, createdAt: artifact.createdAt, source: artifact.source?.startLine ?? Number.MAX_SAFE_INTEGER })),
+    ...artifactPage.artifacts.map((artifact) => ({ kind: 'artifact' as const, value: artifact, key: `ai:${artifact.id}`, createdAt: artifact.createdAt, source: getEffectiveReadingArtifactSource(artifact)?.startLine ?? Number.MAX_SAFE_INTEGER })),
   ].sort((left, right) => options.sort === 'source'
     ? left.source - right.source || left.createdAt - right.createdAt || left.key.localeCompare(right.key)
     : right.createdAt - left.createdAt || left.key.localeCompare(right.key))
@@ -293,13 +370,13 @@ export async function loadReadingArtifactDocumentSummariesPage(options: Artifact
   const markFilter = [`${markTypes}`, ...(searchParts[0] ? [searchParts[0]] : []), ...(markOrganization ? [markOrganization] : [])].join(' AND ')
   const artifactFilter = [`${artifactTypes}`, "reading_artifacts.status = 'active'", ...(searchParts[1] ? [searchParts[1]] : []), ...(aiOrganization ? [aiOrganization] : [])].join(' AND ')
   const sql = `WITH docs AS (
-    SELECT lower(replace(document_path, '\\\\', '/')) AS document_id, document_path AS file_path, document_path AS file_name, created_at, CASE WHEN note IS NULL OR trim(note) = '' THEN 1 ELSE 0 END AS highlights, CASE WHEN note IS NOT NULL AND trim(note) <> '' THEN 1 ELSE 0 END AS annotations, 0 AS ai_artifacts, id AS item_id FROM reading_marks WHERE ${markFilter}
+    SELECT lower(replace(document_path, '\\', '/')) AS document_id, document_path AS file_path, document_path AS file_name, created_at, CASE WHEN note IS NULL OR trim(note) = '' THEN 1 ELSE 0 END AS highlights, CASE WHEN note IS NOT NULL AND trim(note) <> '' THEN 1 ELSE 0 END AS annotations, 0 AS ai_artifacts, id AS item_id FROM reading_marks WHERE ${markFilter}
     UNION ALL
-    SELECT lower(replace(source_file_path, '\\\\', '/')), source_file_path, COALESCE(source_file_name, source_file_path), created_at, 0, 0, 1, id FROM reading_artifacts WHERE ${artifactFilter} AND NULLIF(trim(source_file_path), '') IS NOT NULL
+    SELECT lower(replace(${effectiveSource('reading_artifacts', 'filePath')}, '\\', '/')), ${effectiveSource('reading_artifacts', 'filePath')}, COALESCE(${effectiveSource('reading_artifacts', 'fileName')}, ${effectiveSource('reading_artifacts', 'filePath')}), created_at, 0, 0, 1, id FROM reading_artifacts WHERE ${artifactFilter} AND NULLIF(trim(${effectiveSource('reading_artifacts', 'filePath')}), '') IS NOT NULL
     UNION ALL
-    SELECT CASE WHEN NULLIF(trim(json_extract(value, '$.filePath')), '') IS NOT NULL THEN lower(replace(json_extract(value, '$.filePath'), '\\\\', '/')) ELSE 'legacy-source:' || reading_artifacts.id || ':' || lower(json_extract(value, '$.fileName')) END, json_extract(value, '$.filePath'), json_extract(value, '$.fileName'), reading_artifacts.created_at, 0, 0, 1, reading_artifacts.id FROM reading_artifacts, json_each(CASE WHEN json_valid(structured_content) THEN structured_content ELSE '{}' END, '$.references') WHERE ${artifactFilter} AND json_extract(value, '$.kind') = 'local'
+    SELECT CASE WHEN NULLIF(trim(json_extract(value, '$.filePath')), '') IS NOT NULL THEN lower(replace(json_extract(value, '$.filePath'), '\\', '/')) ELSE 'legacy-source:' || reading_artifacts.id || ':' || lower(json_extract(value, '$.fileName')) END, json_extract(value, '$.filePath'), json_extract(value, '$.fileName'), reading_artifacts.created_at, 0, 0, 1, reading_artifacts.id FROM reading_artifacts, json_each(${effectiveReferences('reading_artifacts')}) WHERE ${artifactFilter} AND json_extract(value, '$.kind') = 'local'
     UNION ALL
-    SELECT '__independent__', NULL, '独立成果', created_at, 0, 0, 1, id FROM reading_artifacts WHERE ${artifactFilter} AND NULLIF(trim(source_file_path), '') IS NULL AND NULLIF(trim(source_file_name), '') IS NULL AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(reading_artifacts.structured_content) THEN reading_artifacts.structured_content ELSE '{}' END, '$.references') WHERE json_extract(value, '$.kind') = 'local')
+    SELECT '__independent__', NULL, '独立成果', created_at, 0, 0, 1, id FROM reading_artifacts WHERE ${artifactFilter} AND NULLIF(trim(${effectiveSource('reading_artifacts', 'filePath')}), '') IS NULL AND NULLIF(trim(${effectiveSource('reading_artifacts', 'fileName')}), '') IS NULL AND NOT EXISTS (SELECT 1 FROM json_each(${effectiveReferences('reading_artifacts')}) WHERE json_extract(value, '$.kind') = 'local')
   ), deduped AS (
     SELECT document_id, item_id, MAX(file_path) AS file_path, MAX(file_name) AS file_name, MAX(created_at) AS created_at, MAX(highlights) AS highlights, MAX(annotations) AS annotations, MAX(ai_artifacts) AS ai_artifacts FROM docs GROUP BY document_id, item_id
   ), grouped AS (

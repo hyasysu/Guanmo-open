@@ -25,6 +25,7 @@ mod rag_index;
 mod reading_reminder_notifications;
 mod startup_metrics;
 mod window_transitions;
+mod workspace_search;
 use api_http::ApiOriginState;
 
 const SECRET_FILE: &str = "secrets.json";
@@ -176,6 +177,8 @@ struct DirectoryEntry {
     is_directory: bool,
     #[serde(rename = "isFile")]
     is_file: bool,
+    #[serde(rename = "fileIdentity", skip_serializing_if = "Option::is_none")]
+    file_identity: Option<String>,
 }
 
 fn ensure_allowed_text_file_path(path: &Path) -> Result<(), String> {
@@ -1091,6 +1094,219 @@ fn read_text_file_with_limit(path: &Path, max_bytes: Option<u64>) -> Result<Stri
     String::from_utf8(bytes).map_err(|err| err.to_string())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelinkCandidate {
+    canonical_path: String,
+    display_path: String,
+    content: String,
+    content_hash: String,
+}
+
+fn open_relink_read_guard(path: &Path) -> Result<fs::File, String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 不允许新的写入或重命名句柄，直到成果事务结束。
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    options.open(path).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+fn relink_path_from_handle(file: &fs::File) -> Result<PathBuf, String> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let handle = file.as_raw_handle();
+    let length = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+    if length == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let mut buffer = vec![0u16; length as usize + 1];
+    let written =
+        unsafe { GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0) };
+    if written == 0 || written as usize >= buffer.len() {
+        return Err("无法核对候选文件的实际路径".into());
+    }
+    Ok(PathBuf::from(OsString::from_wide(
+        &buffer[..written as usize],
+    )))
+}
+
+#[cfg(windows)]
+fn workspace_file_identity(file: &fs::File) -> Option<String> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || workspace_search::is_link(&metadata) {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let id = u128::from_le_bytes(info.FileId.Identifier);
+    (id != 0).then(|| {
+        format!(
+            "{:x}:{:032x}:{:x}",
+            info.VolumeSerialNumber,
+            id,
+            metadata.creation_time()
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn workspace_file_identity(_file: &fs::File) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn directory_entry_file_identity(path: &Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // 连接点在枚举后变化时，不能向前端提供其他路径的身份。
+    let actual = relink_path_from_handle(&file).ok()?;
+    if !actual
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&path.to_string_lossy())
+    {
+        return None;
+    }
+    workspace_file_identity(&file)
+}
+
+#[cfg(not(windows))]
+fn directory_entry_file_identity(_path: &Path) -> Option<String> {
+    None
+}
+
+fn open_relink_candidate(
+    app: &tauri::AppHandle,
+    path: &str,
+) -> Result<(RelinkCandidate, fs::File), String> {
+    use sha2::{Digest, Sha256};
+    let state = app.state::<FsAccessState>();
+    wait_for_file_access_restore_state(state.inner());
+    let requested = PathBuf::from(path);
+    if !is_markdown_file_path(&requested) {
+        return Err("候选文件不是 Markdown 文件".into());
+    }
+    let canonical = ensure_allowed_existing_text_file(&state, &requested, FileAction::ReadText)?;
+    if !is_markdown_file_path(&canonical) {
+        return Err("候选文件不是 Markdown 文件".into());
+    }
+    let mut guard = open_relink_read_guard(&canonical)?;
+    #[cfg(windows)]
+    {
+        let actual = relink_path_from_handle(&guard)?;
+        if !actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&canonical.to_string_lossy())
+            || !is_markdown_file_path(&actual)
+            || !is_authorized_for_action(&state, &actual, FileAction::ReadText)?
+        {
+            return Err("候选文件的实际路径已变化或未授权，请重新选择".into());
+        }
+    }
+    let content = String::from_utf8(read_bytes_with_limit(&mut guard, 1536 * 1024)?)
+        .map_err(|error| error.to_string())?;
+    let canonical_path = canonical.to_string_lossy().into_owned();
+    let display_path = canonical_path
+        .strip_prefix(r"\\?\UNC\")
+        .map(|path| format!(r"\\{path}"))
+        .or_else(|| canonical_path.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| canonical_path.clone());
+    Ok((
+        RelinkCandidate {
+            canonical_path,
+            display_path,
+            content_hash: format!("{:x}", Sha256::digest(content.as_bytes())),
+            content,
+        },
+        guard,
+    ))
+}
+
+#[tauri::command]
+fn inspect_reading_relink_candidate(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<RelinkCandidate, String> {
+    open_relink_candidate(&app, &path).map(|(candidate, _guard)| candidate)
+}
+
+fn open_workspace_relink_candidate(
+    app: &tauri::AppHandle,
+    root: &str,
+    relative_path: &str,
+) -> Result<(RelinkCandidate, fs::File), String> {
+    let state = app.state::<FsAccessState>();
+    let root = workspace_search::authorized_root(&state, Path::new(root))?;
+    let target = workspace_relink_target(&root, relative_path)?;
+    let (candidate, guard) = open_relink_candidate(app, &target.to_string_lossy())?;
+    if !is_inside(&root, Path::new(&candidate.canonical_path)) {
+        return Err("候选文件不在选择的工作区内".into());
+    }
+    Ok((candidate, guard))
+}
+
+fn workspace_relink_target(root: &Path, relative_path: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(relative_path);
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err("无效的工作区相对路径".into());
+    }
+    let mut target = root.to_path_buf();
+    for part in relative.components() {
+        target.push(part.as_os_str());
+        let metadata = fs::symlink_metadata(&target).map_err(|error| error.to_string())?;
+        if workspace_search::is_link(&metadata) {
+            return Err("候选路径包含链接或重解析点".into());
+        }
+    }
+    let canonical = target.canonicalize().map_err(|error| error.to_string())?;
+    if !is_inside(root, &canonical) {
+        return Err("候选文件不在选择的工作区内".into());
+    }
+    Ok(target)
+}
+
+#[tauri::command]
+fn inspect_workspace_relink_candidate(
+    app: tauri::AppHandle,
+    root: String,
+    relative_path: String,
+) -> Result<RelinkCandidate, String> {
+    open_workspace_relink_candidate(&app, &root, &relative_path)
+        .map(|(candidate, _guard)| candidate)
+}
+
 #[tauri::command]
 fn read_text_file_by_path(
     app: tauri::AppHandle,
@@ -1313,6 +1529,72 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{mpsc, Arc};
     use std::thread;
+
+    #[test]
+    fn workspace_relink_rejects_traversal_and_outside_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "guanmo-workspace-relink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let file = root.join("sample.md");
+        std::fs::write(&file, "匿名").unwrap();
+        assert_eq!(
+            super::workspace_relink_target(&root, "sample.md").unwrap(),
+            file
+        );
+        assert!(super::workspace_relink_target(&root, "../sample.md").is_err());
+        assert!(super::workspace_relink_target(&root, &file.to_string_lossy()).is_err());
+        assert!(super::workspace_relink_target(&root, "missing.md").is_err());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reading_relink_guard_blocks_writes_and_renames() {
+        let file = std::env::temp_dir().join(format!(
+            "guanmo-relink-lock-{}-{}.md",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let renamed = file.with_extension("moved.md");
+        std::fs::write(&file, "匿名原文").unwrap();
+        let identity = super::directory_entry_file_identity(&file.canonicalize().unwrap()).unwrap();
+        let guard = super::open_relink_read_guard(&file).unwrap();
+        assert_eq!(
+            super::workspace_file_identity(&guard).as_deref(),
+            Some(identity.as_str())
+        );
+        let actual = super::relink_path_from_handle(&guard).unwrap();
+        assert!(actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&file.canonicalize().unwrap().to_string_lossy()));
+        assert!(std::fs::write(&file, "不应写入").is_err());
+        assert!(std::fs::rename(&file, &renamed).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "匿名原文");
+        drop(guard);
+        std::fs::rename(&file, &renamed).unwrap();
+        assert_eq!(
+            super::directory_entry_file_identity(&renamed.canonicalize().unwrap()).as_deref(),
+            Some(identity.as_str())
+        );
+        std::fs::copy(&renamed, &file).unwrap();
+        assert_ne!(
+            super::directory_entry_file_identity(&file.canonicalize().unwrap()).as_deref(),
+            Some(identity.as_str())
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&renamed).unwrap();
+    }
 
     #[test]
     fn markdown_preview_image_is_available_without_picker_and_does_not_grant_file_actions() {
@@ -1653,10 +1935,26 @@ fn rename_text_file_by_path(
 }
 
 #[tauri::command]
-fn read_dir_by_path(app: tauri::AppHandle, path: String) -> Result<Vec<DirectoryEntry>, String> {
+async fn read_dir_by_path(
+    app: tauri::AppHandle,
+    path: String,
+    include_file_identity: Option<bool>,
+) -> Result<Vec<DirectoryEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        read_directory(&app, &path, include_file_identity.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn read_directory(
+    app: &tauri::AppHandle,
+    path: &str,
+    include_file_identity: bool,
+) -> Result<Vec<DirectoryEntry>, String> {
     let state = app.state::<FsAccessState>();
     wait_for_file_access_restore_state(state.inner());
-    let canonical = ensure_allowed_dir(&state, &PathBuf::from(path), FileAction::ReadDir)
+    let canonical = ensure_allowed_dir(&state, Path::new(path), FileAction::ReadDir)
         .inspect_err(|_| report_file_access_failure("read.directory-authorize"))?;
     let entries = fs::read_dir(canonical).map_err(|err| {
         report_file_access_failure("read.directory");
@@ -1666,10 +1964,21 @@ fn read_dir_by_path(app: tauri::AppHandle, path: String) -> Result<Vec<Directory
         .map(|entry| {
             let entry = entry.map_err(|err| err.to_string())?;
             let file_type = entry.file_type().map_err(|err| err.to_string())?;
+            let file_identity = if include_file_identity && file_type.is_file() {
+                let path = entry.path();
+                if is_markdown_file_path(&path) {
+                    directory_entry_file_identity(&path)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             Ok(DirectoryEntry {
                 name: entry.file_name().to_string_lossy().to_string(),
                 is_directory: file_type.is_dir(),
                 is_file: file_type.is_file(),
+                file_identity,
             })
         })
         .collect()
@@ -1741,6 +2050,8 @@ pub fn run() {
     startup_metrics::mark("BUILDER_DEFAULT_DONE");
     builder = builder
         .manage(FsAccessState::default())
+        .manage(workspace_search::WorkspaceSearchState::default())
+        .manage(workspace_search::RelinkSearchState::default())
         .manage(ApiOriginState::default())
         .manage(rag_index::RagIndexService::default())
         .manage(pending_open_files);
@@ -1895,6 +2206,11 @@ pub fn run() {
             create_dir_by_path,
             rename_text_file_by_path,
             read_dir_by_path,
+            workspace_search::search_workspace,
+            workspace_search::search_relink_candidates,
+            workspace_search::cancel_relink_search,
+            workspace_search::cancel_workspace_search,
+            workspace_search::read_workspace_search_match,
             reveal_file_in_folder,
             take_pending_open_files,
             has_pending_open_files,
@@ -1918,6 +2234,12 @@ pub fn run() {
             database_transactions::load_reading_marks,
             database_transactions::load_reading_marks_page,
             database_transactions::delete_reading_mark,
+            inspect_reading_relink_candidate,
+            inspect_workspace_relink_candidate,
+            database_transactions::read_relink_snapshot,
+            database_transactions::commit_reading_relink,
+            database_transactions::commit_reading_relink_batch,
+            database_transactions::commit_workspace_relink,
             database_transactions::set_reading_artifact_organization,
             database_transactions::save_reading_artifact_category,
             database_transactions::delete_reading_artifact_category,

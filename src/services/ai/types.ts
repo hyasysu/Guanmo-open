@@ -52,6 +52,8 @@ export interface ChatMessageTag {
   endLine?: number
   selectionFrom?: number
   selectionTo?: number
+  documentVersion?: string
+  documentWorkspace?: string | null
 }
 
 export interface ChatMessageContextMeta {
@@ -80,6 +82,7 @@ export interface LocalChatMessageSource {
   heading?: string
   startLine: number
   endLine: number
+  contentHash?: string
 }
 
 export interface WebChatMessageSource {
@@ -277,6 +280,7 @@ export interface ValidateResult {
 
 export interface AiProvider {
   readonly agentToolResultMode?: 'text'
+  readonly contextWindow?: number
   chat(request: ChatRequest): Promise<ChatResponse>
   streamChat(request: ChatRequest): AsyncIterable<StreamChunk>
   embedding(text: string, signal?: AbortSignal): Promise<EmbeddingResponse>

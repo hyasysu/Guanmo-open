@@ -55,6 +55,101 @@ export interface ReadFileOptions {
   maxBytes?: number
 }
 
+export interface ReadingRelinkCandidate {
+  canonicalPath: string
+  displayPath: string
+  content: string
+  contentHash: string
+}
+
+/** 仅检查系统选择器授权的 Markdown 文件，不打开或修改标签页。 */
+export async function inspectReadingRelinkCandidate(path: string): Promise<ReadingRelinkCandidate> {
+  if (!isTauri()) {
+    const { UnsupportedCapabilityError } = await import('@/services/externalHttp')
+    throw new UnsupportedCapabilityError('文件相关能力')
+  }
+  await waitForFileAccessRestore()
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke('inspect_reading_relink_candidate', { path: toNativeFilePath(path) })
+}
+
+export async function inspectWorkspaceRelinkCandidate(root: string, relativePath: string): Promise<ReadingRelinkCandidate> {
+  if (!isTauri()) {
+    const { UnsupportedCapabilityError } = await import('@/services/externalHttp')
+    throw new UnsupportedCapabilityError('文件相关能力')
+  }
+  await waitForFileAccessRestore()
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke('inspect_workspace_relink_candidate', { root: toNativeFilePath(root), relativePath })
+}
+
+export interface SourceSearchMatch {
+  line: number
+  column: number
+  before: string
+  matched: string
+  after: string
+}
+
+export interface WorkspaceSearchResult {
+  files: { relativePath: string; version: string; matches: SourceSearchMatch[] }[]
+  tooLarge: number
+  unreadable: number
+  invalidUtf8: number
+  scanLimited: boolean
+  resultsLimited: boolean
+  timedOut: boolean
+}
+
+export async function searchRelinkCandidates(rootPath: string, contentHash: string, requestId: string, signal: AbortSignal) {
+  const invoke = await workspaceSearchInvoke()
+  await waitForFileAccessRestore()
+  signal.throwIfAborted()
+  const cancel = () => { void invoke('cancel_relink_search', { requestId }).catch(() => {}) }
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    const result = await invoke<WorkspaceSearchResult>('search_relink_candidates', {
+      rootPath: toNativeFilePath(rootPath), contentHash, requestId,
+    })
+    signal.throwIfAborted()
+    return result
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}
+
+async function workspaceSearchInvoke() {
+  if (!isTauri()) {
+    const { UnsupportedCapabilityError } = await import('@/services/externalHttp')
+    throw new UnsupportedCapabilityError('workspace-search')
+  }
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke
+}
+
+export async function searchWorkspace(rootPath: string, query: string, requestId: string, signal: AbortSignal) {
+  const invoke = await workspaceSearchInvoke()
+  await waitForFileAccessRestore()
+  signal.throwIfAborted()
+  const cancel = () => { void invoke('cancel_workspace_search', { requestId }).catch(() => {}) }
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    return await invoke<WorkspaceSearchResult>('search_workspace', {
+      rootPath: toNativeFilePath(rootPath), query, requestId,
+    })
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}
+
+export async function readWorkspaceSearchMatch(rootPath: string, relativePath: string) {
+  const invoke = await workspaceSearchInvoke()
+  await waitForFileAccessRestore()
+  return invoke<{ path: string; content: string; version: string }>('read_workspace_search_match', {
+    rootPath: toNativeFilePath(rootPath), relativePath,
+  })
+}
+
 export async function readFile(path: string, options: ReadFileOptions = {}): Promise<string> {
   if (!isTauri()) throw new Error('Not running in Tauri')
   await waitForFileAccessRestore()
@@ -226,18 +321,20 @@ export interface DirEntry {
   name: string
   isDirectory: boolean
   isFile: boolean
+  fileIdentity?: string
 }
 
-export async function readDir(path: string): Promise<DirEntry[]> {
+export async function readDir(path: string, includeFileIdentity = false): Promise<DirEntry[]> {
   if (!isTauri()) throw new Error('Not running in Tauri')
   await waitForFileAccessRestore()
   const nativePath = toNativeFilePath(path)
   const { invoke } = await import('@tauri-apps/api/core')
-  const entries = await invoke<DirEntry[]>('read_dir_by_path', { path: nativePath })
+  const entries = await invoke<DirEntry[]>('read_dir_by_path', { path: nativePath, ...(includeFileIdentity ? { includeFileIdentity } : {}) })
   return entries.map((e) => ({
     name: e.name,
     isDirectory: e.isDirectory,
     isFile: e.isFile,
+    ...(e.fileIdentity ? { fileIdentity: e.fileIdentity } : {}),
   }))
 }
 

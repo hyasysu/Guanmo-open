@@ -16,7 +16,7 @@ export default defineConfig(({ mode, command }) => ({
               ...Object.keys(config.resolve?.alias ?? {}).filter((alias) => alias.startsWith('@/'))
                 .map((alias) => `!./src/${alias.slice(2)}.{ts,tsx}`),
               // The settings entry and desktop-only children are not direct @/ aliases.
-              '!./src/features/settings/{SettingsPage,ThemeManager,DiagnosticsSettings,DesktopApiKeyControl,UsageReceiptDialog,AdvancedTimeoutSettings,MemoryExtractionStatus,MemoryExtractionSimulator,PreviewScrollSettings}.tsx',
+              '!./src/features/settings/{SettingsPage,ThemeManager,DiagnosticsSettings,DesktopApiKeyControl,UsageReceiptDialog,AdvancedTimeoutSettings,MemoryExtractionStatus,MemoryExtractionSimulator,PreviewScrollSettings,StatusDisplaySettings}.tsx',
               '!./src/components/reading-artifacts/**',
               '!./src/components/update/**',
               '!./src/components/legacy/**',
@@ -55,7 +55,12 @@ export default defineConfig(({ mode, command }) => ({
         ])
         for (const asset of Object.values(bundle)) {
           if (asset.type !== 'asset' || !asset.fileName.endsWith('.css') || typeof asset.source !== 'string') continue
-          const result = await postcss([cssnano({ preset: 'default' })]).process(asset.source, { from: undefined })
+          const stylesheet = postcss.parse(asset.source)
+          // The Web theme runtime never sets this legacy desktop palette attribute.
+          stylesheet.walkRules((rule) => {
+            if (rule.selectors.every((selector) => /\[data-light-palette=["']?github-dmmono["']?\]/.test(selector))) rule.remove()
+          })
+          const result = await postcss([cssnano({ preset: 'default' })]).process(stylesheet, { from: undefined })
           asset.source = result.css
         }
       },

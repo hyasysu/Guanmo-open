@@ -250,7 +250,8 @@ describe('Agent execution budget', () => {
       filePath: `D:\\anonymous\\source-${index + 1}.md`,
       title: `匿名来源 ${index + 1}`,
       chunkId: `chunk-${index + 1}`,
-      snippet: `匿名证据 ${index + 1}：${'内容'.repeat(100)}`,
+      contentHash: `version-${index + 1}`,
+      snippet: `匿名证据 ${index + 1}：${'内容'.repeat(index === 0 ? 3000 : 100)}`,
       titlePath: [],
       startLine: index * 10 + 1,
       endLine: index * 10 + 9,
@@ -259,7 +260,10 @@ describe('Agent execution budget', () => {
       name: 'search_knowledge',
       description: '匿名知识库检索',
       parameters: [],
-      execute: vi.fn(async () => JSON.stringify({ status: 'ok', resultCount: results.length, results }, null, 2)),
+      execute: vi.fn(async () => JSON.stringify({
+        status: 'ok',
+        results: [results[0], results[1], results[1], ...results.slice(2)],
+      }, null, 2)),
     })
     responseQueue.push(
       [{
@@ -282,6 +286,8 @@ describe('Agent execution budget', () => {
     )
     const includedSources = results.filter((source) => toolMessage?.content.includes(source.filePath.replaceAll('\\', '\\\\')))
     expect(includedSources.length).toBeGreaterThan(0)
+    expect(includedSources[0]).toBe(results[1])
+    expect(toolMessage?.content.match(/匿名证据 2：/g)).toHaveLength(1)
     expect(result.sources).toHaveLength(includedSources.length)
     expect(result.sources.map((source) => source.kind === 'web' ? source.url : source.filePath))
       .toEqual(includedSources.map((source) => source.filePath))
@@ -420,8 +426,8 @@ describe('Agent execution budget', () => {
         content: '我会先查看当前时间',
         done: true,
         toolCallDeltas: [
-          { index: 0, name: 'get_current_time', arguments: '{}' },
-          { index: 1, name: 'list_memories', arguments: '{}' },
+          { index: 0, id: 'time-1', name: 'get_current_time', arguments: '{}' },
+          { index: 1, id: 'memories-1', name: 'list_memories', arguments: '{}' },
         ],
       }],
       [{ content: '匿名多工具答案', done: true }],
@@ -430,11 +436,20 @@ describe('Agent execution budget', () => {
 
     await runAgent({
       query: '匿名多工具行动说明',
+      chatHistory: [
+        { role: 'user', content: '旧问题' },
+        { role: 'assistant', content: '旧'.repeat(33_000) },
+      ],
       candidateToolNames: ['get_current_time', 'list_memories'],
       streamEnabled: true,
       onStep,
     })
 
+    expect(streamChat).toHaveBeenCalledTimes(2)
+    expect(streamChat.mock.calls[0][0].messages.some(message => message.content === '旧问题')).toBe(false)
+    expect(streamChat.mock.calls[1][0].messages.filter(message => 'tool_calls' in message || message.role === 'tool'))
+      .toMatchObject([{ tool_calls: [{ id: 'time-1' }, { id: 'memories-1' }] },
+        { role: 'tool', tool_call_id: 'time-1' }, { role: 'tool', tool_call_id: 'memories-1' }])
     expect(onStep.mock.calls
       .map(([step]) => step)
       .filter((step) => step.type === 'action')
