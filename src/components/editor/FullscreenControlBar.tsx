@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { invoke } from '@tauri-apps/api/core'
-import { Copy, Download, Plus, Trash2 } from 'lucide-react'
+import { Copy, Download, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { useEditorStore, type Tab } from '@/stores/editorStore'
 import { useAppStore } from '@/stores/appStore'
 import { FULLSCREEN_CONTENT_PADDING_PERCENT, useSettingsStore, type ThemeId } from '@/stores/settingsStore'
@@ -10,10 +10,11 @@ import { addFileContextTag, summarizeFileWithAi } from '@/services/aiContext'
 import { addKnowledgeDocument, isKnowledgeDocumentIndexed } from '@/services/rag/knowledgeBase'
 import { isMarkdownPath } from '@/services/rag/indexer'
 import { isSameFilePath } from '@/services/pathIdentity'
-import { reloadOpenedTabFromDisk, saveTabAsFile } from '@/services/fileEntryActions'
+import { saveTabAsFile } from '@/services/fileEntryActions'
 import { describeFileOperationError } from '@/services/fileOperationErrors'
 import { toast } from '@/services/toast'
-import { ContextMenu, ContextMenuGroupTitle, ContextMenuItem, ContextMenuSeparator } from '@/components/common/ContextMenu'
+import { ContextMenu, ContextMenuItem } from '@/components/common/ContextMenu'
+import { TabContextMenu } from './TabContextMenu'
 import { useFullscreen } from '@/hooks/useFullscreen'
 import { useFileRename } from '@/hooks/useFileRename'
 import { SettingSlider } from '@/components/common/SettingSlider'
@@ -21,6 +22,7 @@ import { isTauri, openFileDialog } from '@/hooks/useTauri'
 import { deleteReadingBackground, downloadReadingBackground, importReadingBackground, listReadingBackgrounds, OFFICIAL_BACKGROUNDS, readReadingBackground, type BackgroundItem, type BackgroundLibrary } from '@/services/fullscreenBackgrounds'
 import { releaseFullscreenBackground, updateFullscreenBackground, waitForFullscreenVisualIdle } from '@/services/fullscreenBackgroundLayer'
 import { createMorphingSurfaceMotion, type MorphingLayoutTarget } from '@/components/common/useMorphingMotion'
+import { useDocumentRefresh } from './useDocumentRefresh'
 
 type ViewMode = 'edit' | 'preview' | 'edit-preview' | 'dual-preview' | 'diff-preview'
 type FullscreenOptionPanelId = 'padding' | 'theme' | 'background'
@@ -113,6 +115,7 @@ export function FullscreenControlBar({
   const closeTab = useEditorStore((s) => s.closeTab)
   const setRightPaneTabId = useEditorStore((s) => s.setRightPaneTabId)
   const togglePinTab = useEditorStore((s) => s.togglePinTab)
+  const toggleFavorite = useEditorStore((s) => s.toggleFavorite)
   const favorites = useEditorStore((s) => s.favorites)
   const aiPanelOpen = useAppStore((s) => s.aiPanelOpen)
   const toggleAiPanel = useAppStore((s) => s.toggleAiPanel)
@@ -166,8 +169,8 @@ export function FullscreenControlBar({
     })
     return () => { cancelled = true }
   }, [])
-  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
-  const canReloadActiveTab = Boolean(activeTab?.filePath) && isTauri()
+  const activeFilePath = tabs.find((tab) => tab.id === activeTabId)?.filePath
+  const { showRefresh, canRefresh, requestRefresh, refreshDialog } = useDocumentRefresh(activeTabId, activeFilePath)
 
   const clearHideTimer = useCallback(() => {
     if (hideTimerRef.current !== null) {
@@ -270,7 +273,8 @@ export function FullscreenControlBar({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (document.querySelector('[data-editor-search-overlay], [data-context-menu="true"]')) return
+      if (document.querySelector('[data-editor-search-overlay], [data-context-menu="true"], [data-agent-timeline], [data-document-refresh-dialog]')) return
+      if (e.target instanceof Element && e.target.closest('[data-fullscreen-ai-navigation-expanded]')) return
       if (activeOptionPanel) {
         e.preventDefault()
         e.stopPropagation()
@@ -509,21 +513,6 @@ export function FullscreenControlBar({
     updateAppearanceSettings({ themeId: nextTheme })
   }, [updateAppearanceSettings])
 
-  const handleReloadFromDisk = useCallback(async () => {
-    const state = useEditorStore.getState()
-    const tab = state.tabs.find((item) => item.id === state.activeTabId)
-    if (!tab) return
-
-    try {
-      if (await reloadOpenedTabFromDisk(tab)) {
-        toast.success('已重新读取文件')
-      }
-    } catch (err) {
-      console.error('Reload file failed:', err)
-      toast.error(describeFileOperationError(err, '重新读取文件失败'))
-    }
-  }, [])
-
   const copyFullscreenBackgroundPrompt = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(FULLSCREEN_BACKGROUND_IMAGE_PROMPT)
@@ -599,6 +588,9 @@ export function FullscreenControlBar({
       case 'pinTab':
         togglePinTab(tabId)
         break
+      case 'favorite':
+        if (contextTab?.filePath) toggleFavorite(contextTab.filePath)
+        break
       case 'addToKb':
       case 'updateKb': {
         if (!contextTab?.filePath) return
@@ -640,7 +632,7 @@ export function FullscreenControlBar({
         }
         break
     }
-  }, [closeTab, contextMenu, contextTab, rename, setRightPaneTabId, setViewMode, switchPanel, tabs, togglePinTab, viewMode])
+  }, [closeTab, contextMenu, contextTab, rename, setRightPaneTabId, setViewMode, switchPanel, tabs, toggleFavorite, togglePinTab, viewMode])
 
   const sortedTabs = [...tabs].sort((a, b) => {
     if (a.pinned && !b.pinned) return -1
@@ -667,7 +659,7 @@ export function FullscreenControlBar({
       >
         <div
           ref={shellRef}
-          className="gm-fullscreen-control-shell gm-instant-color relative max-w-[min(960px,calc(100vw-32px))] overflow-hidden rounded-2xl border px-3 py-2 [backface-visibility:hidden] [isolation:isolate]"
+          className="gm-fullscreen-control-shell gm-instant-color relative max-w-[min(960px,calc(100vw-32px))] overflow-hidden rounded-[var(--gm-radius-floating)] border px-3 py-2 [backface-visibility:hidden] [isolation:isolate]"
         >
           <div
             aria-hidden="true"
@@ -696,14 +688,18 @@ export function FullscreenControlBar({
             </div>
             <div className="flex flex-shrink-0 items-center gap-1">
               <Separator />
-              <BubbleButton
-                onClick={() => void handleReloadFromDisk()}
-                title={canReloadActiveTab ? '重新读取当前文件' : '当前文件无法重新读取'}
-                variant="text"
-                disabled={!canReloadActiveTab}
-              >
-                刷新
-              </BubbleButton>
+              {showRefresh && (
+                <BubbleButton
+                  onClick={requestRefresh}
+                  title={canRefresh ? '刷新文档' : '当前文件无法重新读取'}
+                  ariaLabel="重新读取当前文件"
+                  variant="text"
+                  disabled={!canRefresh}
+                  square
+                >
+                  <RefreshCw size={16} strokeWidth={1.7} className="mx-auto" aria-hidden="true" />
+                </BubbleButton>
+              )}
               <BubbleButton onClick={toggleAiPanel} active={aiPanelOpen} title="切换 AI 助手" variant="text">
                 AI
               </BubbleButton>
@@ -760,7 +756,7 @@ export function FullscreenControlBar({
                     data-active={active ? 'true' : 'false'}
                     onClick={() => setActiveTab(tab.id)}
                     onContextMenu={(e) => handleTabContextMenu(e, tab.id)}
-                    className={`group gm-fullscreen-tab-button flex h-9 max-w-[300px] flex-shrink-0 items-center gap-2 rounded-lg px-3 text-body font-semibold transition-colors ${
+                    className={`group gm-fullscreen-tab-button flex h-9 max-w-[300px] flex-shrink-0 items-center gap-2 rounded-[var(--gm-radius-control)] px-3 text-body font-semibold transition-colors ${
                       active
                         ? 'text-gm-primary underline underline-offset-4'
                         : 'text-gm-text-secondary hover:bg-gm-surface-hover hover:text-gm-text'
@@ -793,7 +789,7 @@ export function FullscreenControlBar({
                         e.stopPropagation()
                         closeTab(tab.id)
                       }}
-                      className="flex-shrink-0 opacity-0 group-hover:opacity-100 rounded-full p-0 text-gm-text-tertiary hover:bg-gm-surface-overlay hover:text-gm-error transition-opacity"
+                      className="flex-shrink-0 opacity-0 group-hover:opacity-100 rounded-[var(--gm-radius-control)] p-0 text-gm-text-tertiary hover:bg-gm-surface-overlay hover:text-gm-error transition-opacity"
                       title="关闭"
                     >
                       <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -814,6 +810,7 @@ export function FullscreenControlBar({
 
         {fileMenuOpen && <ContextMenu
           id="fullscreen-file-menu"
+          className="gm-fullscreen-menu !rounded-[var(--gm-radius-floating)]"
           data-fullscreen-file-menu="true"
           aria-label="文件操作"
           anchor={fileMenuButtonRef.current}
@@ -884,7 +881,7 @@ export function FullscreenControlBar({
                   title="复制适合阅读背景的生图提示词"
                   aria-label="复制生图提示词"
                   onClick={() => void copyFullscreenBackgroundPrompt()}
-                  className="gm-fullscreen-file-action flex items-center gap-1.5 rounded-lg px-3 py-2 text-body font-semibold transition-colors"
+                  className="gm-fullscreen-file-action flex items-center gap-1.5 rounded-[var(--gm-radius-control)] px-3 py-2 text-body font-semibold transition-colors"
                 >
                   <Copy size={14} aria-hidden="true" />
                   生图提示词
@@ -893,7 +890,7 @@ export function FullscreenControlBar({
                   type="button"
                   aria-pressed={backgroundEnabled}
                   onClick={() => updateAppearanceSettings({ fullscreenBackgroundEnabled: !backgroundEnabled })}
-                  className="gm-fullscreen-file-action rounded-lg px-3 py-2 text-body font-semibold transition-colors"
+                  className="gm-fullscreen-file-action rounded-[var(--gm-radius-control)] px-3 py-2 text-body font-semibold transition-colors"
                 >
                   {backgroundEnabled ? '停用背景' : '启用背景'}
                 </button>
@@ -917,7 +914,7 @@ export function FullscreenControlBar({
                 <div className="text-caption font-semibold text-gm-text-secondary">我的背景</div>
                 <button type="button" onClick={() => void chooseBackground()} disabled={backgroundLibrary.localBackgrounds.length >= 3}
                   title={backgroundLibrary.localBackgrounds.length >= 3 ? '最多添加 3 张背景' : '导入本地背景'}
-                  className="gm-fullscreen-file-action flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45">
+                  className="gm-fullscreen-file-action flex items-center gap-1 rounded-[var(--gm-radius-control)] px-2 py-1 text-caption font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45">
                   <Plus size={14} aria-hidden="true" />导入
                 </button>
               </div>
@@ -940,82 +937,20 @@ export function FullscreenControlBar({
         </AnimatePresence>
       </div>
 
+      {refreshDialog}
+
       {contextMenu && (
-        <ContextMenu position={contextMenu} onClose={() => setContextMenu(null)} minWidth={176} maxWidth={176}>
-          <ContextMenuGroupTitle>标签操作</ContextMenuGroupTitle>
-          <ContextMenuItem onClick={() => handleContextAction('pinTab')}>
-            {contextTab?.pinned ? '取消固定' : '固定标签'}
-          </ContextMenuItem>
-          <ContextMenuItem onClick={() => handleContextAction('openInRightPane')}>
-            在右栏打开
-          </ContextMenuItem>
-          <ContextMenuItem onClick={() => handleContextAction('rename')} disabled={!contextTab?.filePath}>
-            重命名
-          </ContextMenuItem>
-          <ContextMenuItem onClick={() => handleContextAction('saveAs')}>
-            另存为
-          </ContextMenuItem>
-          <ContextMenuSeparator />
-          <ContextMenuGroupTitle>AI 助手</ContextMenuGroupTitle>
-          <ContextMenuItem onClick={() => handleContextAction('aiSummarize')}>
-            AI 总结该文件
-          </ContextMenuItem>
-          <ContextMenuItem onClick={() => handleContextAction('addToAi')}>
-            添加文件到 AI 上下文
-          </ContextMenuItem>
-          <ContextMenuSeparator />
-          <ContextMenuGroupTitle>文件与索引</ContextMenuGroupTitle>
-          {contextTab?.filePath && (
-            <ContextMenuItem onClick={() => handleContextAction('copyPath')}>
-              复制路径
-            </ContextMenuItem>
-          )}
-          {contextTab?.filePath && (
-            <ContextMenuItem onClick={() => handleContextAction('revealFile')}>
-              打开文件位置
-            </ContextMenuItem>
-          )}
-          {contextTab?.filePath && isMarkdownPath(contextTab.filePath) && (
-            <>
-              <ContextMenuSeparator />
-              <ContextMenuGroupTitle>知识库</ContextMenuGroupTitle>
-              {kbStatus === 'checking' && (
-                <ContextMenuItem onClick={() => {}} disabled>
-                  正在读取知识库状态…
-                </ContextMenuItem>
-              )}
-              {kbStatus === 'not-indexed' && (
-                <ContextMenuItem onClick={() => handleContextAction('addToKb')}>
-                  加入知识库
-                </ContextMenuItem>
-              )}
-              {kbStatus === 'indexed' && (
-                <ContextMenuItem onClick={() => handleContextAction('updateKb')}>
-                  ✓ 已加入知识库（点击更新）
-                </ContextMenuItem>
-              )}
-              {kbStatus === 'adding' && (
-                <ContextMenuItem onClick={() => {}} disabled>
-                  正在加入知识库…
-                </ContextMenuItem>
-              )}
-            </>
-          )}
-          <ContextMenuSeparator />
-          <ContextMenuGroupTitle>关闭标签</ContextMenuGroupTitle>
-          <ContextMenuItem onClick={() => handleContextAction('close')}>
-            关闭
-          </ContextMenuItem>
-          <ContextMenuItem onClick={() => handleContextAction('closeOthers')}>
-            关闭其他
-          </ContextMenuItem>
-          <ContextMenuItem onClick={() => handleContextAction('closeRight')}>
-            关闭右侧标签
-          </ContextMenuItem>
-          <ContextMenuItem onClick={() => handleContextAction('closeAll')}>
-            全部关闭
-          </ContextMenuItem>
-        </ContextMenu>
+        <TabContextMenu
+          key={contextMenu.tabId}
+          position={contextMenu}
+          onClose={() => setContextMenu(null)}
+          onAction={handleContextAction}
+          hasPath={Boolean(contextTab?.filePath)}
+          favorite={Boolean(contextTab?.filePath && favorites.some((path) => isSameFilePath(path, contextTab.filePath)))}
+          pinned={Boolean(contextTab?.pinned)}
+          kbStatus={kbStatus}
+          fullscreen
+        />
       )}
     </>
   )
@@ -1078,7 +1013,7 @@ function FullscreenOptionPanel({
         top,
         width: availableWidth,
         height: panelHeight,
-        borderRadius: 16,
+        borderRadius: Number.parseFloat(getComputedStyle(host).getPropertyValue('--gm-radius-floating')) || 12,
         padding: 0,
       }
       setLayout((current) => sameMorphingTarget(current.source, source) && sameMorphingTarget(current.target, target)
@@ -1121,7 +1056,7 @@ function FullscreenOptionPanel({
       data-fullscreen-option-panel="true"
       role="dialog"
       aria-label={id === 'fullscreen-padding-card' ? '调整全屏正文边距' : id === 'fullscreen-theme-card' ? '选择主题' : '设置全屏阅读背景'}
-      className="absolute z-[60] overflow-hidden rounded-2xl"
+      className="absolute z-[60] overflow-hidden rounded-[var(--gm-radius-floating)]"
       initial={shouldAnimate ? surface.initial : surface.animate}
       animate={surface.animate}
       exit={shouldAnimate ? { ...closing.animate, opacity: 0 } : { ...surface.animate, opacity: 0 }}
@@ -1132,7 +1067,7 @@ function FullscreenOptionPanel({
     >
       <div
         aria-hidden="true"
-        className="gm-fullscreen-spacing-card absolute left-0 top-0 rounded-2xl border"
+        className="gm-fullscreen-spacing-card absolute left-0 top-0 rounded-[var(--gm-radius-floating)] border"
         style={{ width: layout.target.width, height: layout.target.height, pointerEvents: 'none' }}
       />
       <div
@@ -1176,6 +1111,7 @@ function BubbleButton({
   variant,
   ariaExpanded,
   ariaControls,
+  ariaLabel,
   disabled = false,
   ariaHasPopup,
   buttonRef,
@@ -1188,6 +1124,7 @@ function BubbleButton({
   variant?: 'pill' | 'text'
   ariaExpanded?: boolean
   ariaControls?: string
+  ariaLabel?: string
   disabled?: boolean
   ariaHasPopup?: 'menu' | 'dialog'
   buttonRef?: RefObject<HTMLButtonElement>
@@ -1199,12 +1136,13 @@ function BubbleButton({
       type="button"
       onClick={onClick}
       title={title}
+      aria-label={ariaLabel}
       aria-expanded={ariaExpanded}
       aria-controls={ariaControls}
       disabled={disabled}
       aria-haspopup={ariaHasPopup}
       data-active={active ? 'true' : 'false'}
-      className={`gm-fullscreen-bubble h-8 flex-shrink-0 whitespace-nowrap rounded-full ${square ? 'w-8 p-0' : 'px-3'} text-body font-bold transition-colors ${
+      className={`gm-fullscreen-bubble h-8 flex-shrink-0 whitespace-nowrap rounded-[var(--gm-radius-control)] ${square ? 'w-8 p-0' : 'px-3'} text-body font-bold transition-colors ${
         disabled
           ? 'cursor-not-allowed text-gm-text-tertiary opacity-50'
           : active

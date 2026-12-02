@@ -1,9 +1,11 @@
+import { Pencil, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Button, Input, Switch } from 'animal-island-ui'
 import {
   AI_SHORTCUT_LABEL_MAX_LENGTH,
   AI_SHORTCUT_PROMPT_MAX_LENGTH,
+  isAiShortcutAvailable,
   type AiShortcutAction,
 } from '@/services/aiShortcutActions'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -23,6 +25,7 @@ function createActionId() {
 
 export function AiShortcutSettings() {
   const actions = useSettingsStore((state) => state.aiShortcutActions)
+  const visibleActions = actions.filter(isAiShortcutAvailable)
   const setActions = useSettingsStore((state) => state.setAiShortcutActions)
   const resetActions = useSettingsStore((state) => state.resetAiShortcutActions)
   const [draft, setDraft] = useState<ActionDraft | null>(null)
@@ -117,10 +120,12 @@ export function AiShortcutSettings() {
   }
 
   const moveAction = (fromIndex: number, toIndex: number) => {
-    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || toIndex >= actions.length) return
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || toIndex >= visibleActions.length) return
     const next = [...actions]
-    const [moved] = next.splice(fromIndex, 1)
-    next.splice(toIndex, 0, moved)
+    const from = next.findIndex((action) => action.id === visibleActions[fromIndex].id)
+    const to = next.findIndex((action) => action.id === visibleActions[toIndex].id)
+    const [moved] = next.splice(from, 1)
+    next.splice(to, 0, moved)
     setActions(next)
   }
 
@@ -140,9 +145,9 @@ export function AiShortcutSettings() {
     <div className="w-full pb-6">
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 className="text-micro font-bold uppercase tracking-wider text-gm-text-tertiary">选区 AI 快捷操作</h3>
+          <h3 className="text-body font-semibold text-gm-text">选区 AI 快捷操作</h3>
           <p className="mt-1 text-caption text-gm-text-secondary">
-            用于源码编辑器与 Markdown 预览区的选区右键菜单，命令会沿用当前 AI 路由和自动发送设置。
+            选中文字后右键使用，操作会自动发送给 AI。
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -152,23 +157,23 @@ export function AiShortcutSettings() {
       </div>
 
       <div className="space-y-2">
-        {actions.length === 0 && (
-          <div className="rounded-xl border border-dashed border-gm-border bg-gm-surface-elevated px-4 py-6 text-center text-caption text-gm-text-secondary">
+        {visibleActions.length === 0 && (
+          <div className="rounded-[var(--gm-radius-surface)] border border-dashed border-gm-border bg-gm-surface-elevated px-4 py-6 text-center text-caption text-gm-text-secondary">
             当前没有快捷操作，可新增操作或恢复默认列表。
           </div>
         )}
-        {actions.map((action, index) => (
+        {visibleActions.map((action, index) => (
           <div
             key={action.id}
             data-ai-shortcut-row={action.id}
-            className="flex items-center gap-2 rounded-xl border border-gm-border bg-gm-surface-elevated px-3 py-2"
+            className="flex items-center gap-2 border-b border-gm-border-subtle py-2"
           >
             <div className="flex shrink-0 flex-col" aria-label={`调整“${action.label}”顺序`}>
               <button
                 type="button"
                 aria-label={`上移“${action.label}”`}
                 disabled={index === 0}
-                className="flex h-5 w-6 items-center justify-center rounded text-caption leading-none text-gm-text-tertiary transition-colors hover:bg-gm-surface-hover hover:text-gm-text disabled:cursor-not-allowed disabled:opacity-30"
+                className="flex h-5 w-6 items-center justify-center rounded-[var(--gm-radius-compact)] text-caption leading-none text-gm-text-tertiary transition-colors hover:bg-gm-surface-hover hover:text-gm-text disabled:cursor-not-allowed disabled:opacity-30"
                 onClick={() => moveAction(index, index - 1)}
               >
                 ↑
@@ -176,8 +181,8 @@ export function AiShortcutSettings() {
               <button
                 type="button"
                 aria-label={`下移“${action.label}”`}
-                disabled={index === actions.length - 1}
-                className="flex h-5 w-6 items-center justify-center rounded text-caption leading-none text-gm-text-tertiary transition-colors hover:bg-gm-surface-hover hover:text-gm-text disabled:cursor-not-allowed disabled:opacity-30"
+                disabled={index === visibleActions.length - 1}
+                className="flex h-5 w-6 items-center justify-center rounded-[var(--gm-radius-compact)] text-caption leading-none text-gm-text-tertiary transition-colors hover:bg-gm-surface-hover hover:text-gm-text disabled:cursor-not-allowed disabled:opacity-30"
                 onClick={() => moveAction(index, index + 1)}
               >
                 ↓
@@ -191,15 +196,15 @@ export function AiShortcutSettings() {
               checked={action.enabled}
               onChange={(enabled) => toggleAction(action.id, enabled)}
             />
-            <Button type="default" size="small" onClick={() => openEdit(action)}>编辑</Button>
-            <Button type="default" size="small" danger onClick={() => deleteAction(action)}>删除</Button>
+            <button type="button" className="gm-settings-icon-button" title="编辑" aria-label={`编辑“${action.label}”`} onClick={() => openEdit(action)}><Pencil size={16} /></button>
+            <button type="button" className="gm-settings-icon-button gm-settings-icon-button--danger" title="删除" aria-label={`删除“${action.label}”`} onClick={() => deleteAction(action)}><Trash2 size={16} /></button>
           </div>
         ))}
       </div>
 
       {draft && createPortal(
         <div
-          className={`gm-settings-mask gm-ai-shortcut-dialog-mask fixed inset-0 z-[1100] flex items-center justify-center p-4 ${
+          className={`gm-settings-mask gm-settings-controls gm-ai-shortcut-dialog-mask fixed inset-0 z-[1100] flex items-center justify-center p-4 ${
             editorClosing ? 'is-closing pointer-events-none' : ''
           }`}
           onMouseDown={(event) => {
@@ -222,7 +227,7 @@ export function AiShortcutSettings() {
                 <button
                   type="button"
                   aria-label="关闭快捷操作编辑弹窗"
-                  className="rounded-lg px-2 py-1 text-body text-gm-text-secondary hover:bg-gm-surface-hover hover:text-gm-text"
+                  className="rounded-[var(--gm-radius-control)] px-2 py-1 text-body text-gm-text-secondary hover:bg-gm-surface-hover hover:text-gm-text"
                   onClick={closeEditor}
                 >
                   ×
@@ -251,7 +256,7 @@ export function AiShortcutSettings() {
                     value={draft.prompt}
                     maxLength={AI_SHORTCUT_PROMPT_MAX_LENGTH}
                     placeholder="描述 AI 应如何处理当前选区"
-                    className={`min-h-36 w-full resize-y rounded-xl border bg-gm-surface px-3 py-2 text-body text-gm-text outline-none transition-colors placeholder:text-gm-text-tertiary ${
+                    className={`min-h-36 w-full resize-y rounded-[var(--gm-radius-control)] border bg-gm-surface px-3 py-2 text-body text-gm-text outline-none transition-colors placeholder:text-gm-text-tertiary ${
                       errors.prompt ? 'border-gm-error' : 'border-gm-border focus:border-gm-primary'
                     }`}
                     onChange={(event) => {

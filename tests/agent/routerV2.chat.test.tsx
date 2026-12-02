@@ -10,6 +10,8 @@ import { getDirectChatMetrics } from '@/services/agent/directChat'
 import type { Memory } from '@/services/database/persistence'
 import type { AgentResult, AgentRunRequest } from '@/services/agent/types'
 import { prepareConversationContext } from '@/services/agent/conversationRequest'
+import { useEditorStore } from '@/stores/editorStore'
+import * as contentHash from '@/services/rag/contentHash'
 
 const mocks = vi.hoisted(() => ({
   foreground: vi.fn(),
@@ -72,6 +74,50 @@ beforeEach(() => {
 })
 
 describe('Router V2 real chat orchestration', () => {
+  it('does not prepare a cancelled request when its document hash completes late', async () => {
+    const content = '匿名正文'
+    const { tabs, activeTabId } = useEditorStore.getState()
+    useEditorStore.setState({ tabs: [{ id: 'tab-a', title: '匿名.md', filePath: 'C:/Temp/anonymous.md', content, savedContent: content, modified: false }], activeTabId: 'tab-a' })
+    let release!: (value: string) => void
+    const hash = vi.spyOn(contentHash, 'createExactContentHash').mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    const { result, unmount } = renderHook(() => useAiChat())
+    let task!: Promise<void>
+    act(() => { task = result.current.sendMessage('解释', false, [{ id: 's', type: 'selection', title: '匿名.md', filePath: 'C:/Temp/anonymous.md', content, preview: content, selectionFrom: 0, selectionTo: content.length }]) })
+    await waitFor(() => expect(release).toBeTypeOf('function'))
+    unmount()
+    const remounted = renderHook(() => useAiChat())
+    await act(async () => { await remounted.result.current.sendMessage('不应重复发送') })
+    act(() => remounted.result.current.cancelStream())
+    await act(async () => { release('hash'); await task })
+    expect(prepareConversationContext).not.toHaveBeenCalled()
+    expect(mocks.answer).not.toHaveBeenCalled()
+    expect(useChatStore.getState().timeline.at(-1)?.type).toBe('cancelled')
+    expect(useChatStore.getState().timeline.some(item => item.label === '正在准备附件上下文')).toBe(false)
+    hash.mockRestore()
+    useEditorStore.setState({ tabs, activeTabId })
+  })
+  it('offers the selection tool on the first chat in a fresh module runtime', async () => {
+    const { result } = renderHook(() => useAiChat())
+    await act(async () => { await result.current.sendMessage('把这段翻译成中文', false, [{
+      id: 'selection-1', type: 'selection', title: '匿名.md', filePath: 'C:/Temp/anonymous.md',
+      content: 'Hello.', preview: 'Hello.', selectionFrom: 0, selectionTo: 6,
+    }]) })
+    expect(mocks.answer).toHaveBeenCalledTimes(1)
+    expect(mocks.answer.mock.calls[0][0].tools?.map((tool: { function: { name: string } }) => tool.function.name))
+      .toEqual(['read_selection_context'])
+    expect(mocks.agent).not.toHaveBeenCalled()
+  })
+
+  it('reports unavailable model configuration as a failed timeline stage', async () => {
+    mocks.aiReady.mockReturnValue(false)
+    useSettingsStore.setState({ ai: { ...DEFAULT_AI_CONFIG } })
+    const { result } = renderHook(() => useAiChat())
+    await act(async () => { await result.current.sendMessage('匿名请求') })
+    expect(mocks.answer).not.toHaveBeenCalled()
+    expect(useChatStore.getState().streaming).toBe(false)
+    expect(useChatStore.getState().timeline.at(-1)).toMatchObject({ type: 'error', label: 'AI 客户端配置未就绪' })
+  })
+
   it('shows the current route in the timeline and clears the previous route on a new request', async () => {
     const { result } = renderHook(() => useAiChat())
     await act(async () => { await result.current.sendMessage('你好') })
@@ -222,16 +268,17 @@ describe('Router V2 real chat orchestration', () => {
     expect(mocks.classify).not.toHaveBeenCalled()
     expect(mocks.memory).not.toHaveBeenCalled()
     expect(mocks.agent).not.toHaveBeenCalled()
-    expect(mocks.answer.mock.calls[0][0].tools).toBeUndefined()
+    expect(mocks.answer.mock.calls[0][0].tools?.map((tool: { function: { name: string } }) => tool.function.name))
+      .toEqual(['read_selection_context'])
     expect(mocks.answer.mock.calls[0][0].messages.some((message: { content: string }) => message.content.includes('hello'))).toBe(true)
   })
 
-  it('restores the original Direct payload when core tools are switched off', async () => {
+  it('enables core tools when old settings switched them off', async () => {
     useSettingsStore.setState(state => ({ ai: { ...state.ai, routing: { coreToolsEnabled: false } } }))
     const { result } = renderHook(() => useAiChat())
     await act(async () => { await result.current.sendMessage('给个建议') })
     expect(mocks.answer).toHaveBeenCalledTimes(1)
-    expect(mocks.answer.mock.calls[0][0].tools).toBeUndefined()
+    expect(mocks.answer.mock.calls[0][0].tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['search_memory', 'search_knowledge'])
     expect(mocks.memory).not.toHaveBeenCalled()
   })
 

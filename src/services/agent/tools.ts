@@ -130,25 +130,25 @@ function toContextTag(tag: ChatMessageTag, index: number): ContextTag {
   }
 }
 
-function getAuthorizedContextTags(): AuthorizedContextTag[] {
-  const activeScope = getAgentScopeContext()
+function getAuthorizedContextTags(scope = getAgentScopeContext()): AuthorizedContextTag[] {
+  const activeScope = scope
   return activeScope?.contextTags.map((tag) => ({ tag })) || []
 }
 
-function getCurrentEditTargets() {
-  return getAgentScopeContext()?.editTargets || []
+function getCurrentEditTargets(scope = getAgentScopeContext()) {
+  return scope?.editTargets || []
 }
 
-function findEditTargetById(targetId: unknown) {
+function findEditTargetById(targetId: unknown, scope = getAgentScopeContext()) {
   if (typeof targetId !== 'string' || !targetId.trim()) return undefined
-  return getCurrentEditTargets().find((target) => target.id === targetId)
+  return getCurrentEditTargets(scope).find((target) => target.id === targetId)
 }
 
-function findContextTagForEditTarget(targetId: unknown): ContextTag | undefined {
-  const target = findEditTargetById(targetId)
+function findContextTagForEditTarget(targetId: unknown, scope = getAgentScopeContext()): ContextTag | undefined {
+  const target = findEditTargetById(targetId, scope)
   if (!target) return undefined
 
-  return getAuthorizedContextTags()
+  return getAuthorizedContextTags(scope)
     .map((entry) => entry.tag)
     .find((tag) =>
       tag.type === target.type
@@ -555,13 +555,13 @@ export function registerBuiltinTools() {
 
   registerTool({
     name: 'read_selection_context',
-    description: '读取本轮 selection 标签附近的 AST 语义原子。direction=auto 按相关性读取，before/after/both 按指定方向和文档顺序读取；框选 Markdown 标题并读取 after 时，范围限定为该标题及其子标题正文。Level 1 总预算 700 tokens；仅当信息不足时再调用 Level 2，累计扩展到 1400 tokens 且只返回新增语义原子。禁止跳过 Level 1、重复读取同一级或直接读取全文。',
+    description: '读取本轮 selection 选区之外的相邻正文。选区正文已附在请求中；只在需要补充邻文依据时调用。Level 1 总预算 700 tokens；只有 Level 1 成功且证据仍不足时才调用 Level 2，累计扩展到 1400 tokens，且只返回新增语义原子。翻译、概括或解释选区正文时，如果现有正文足够，无需调用。禁止跳级、重复读取同一级或直接读取全文。',
     parameters: [
       { name: 'targetId', type: 'string', description: '本轮 selection 目标 ID；只有一个选区目标时可省略', required: false },
       { name: 'level', type: 'number', description: '递进读取层级，只能是 1 或 2，默认 1', required: false },
       { name: 'direction', type: 'string', description: '读取方向：auto、before、after 或 both，默认 auto', required: false },
     ],
-    execute: async (args) => {
+    execute: async (args, context) => {
       if (args.level !== undefined && args.level !== 1 && args.level !== 2) {
         return '读取选区上下文失败：level 只能是 1 或 2。'
       }
@@ -570,9 +570,10 @@ export function registerBuiltinTools() {
         return '读取选区上下文失败：direction 只能是 auto、before、after 或 both。'
       }
       const direction = (args.direction || 'auto') as SelectionContextDirection
-      const selectionTargets = getCurrentEditTargets().filter((target) => target.type === 'selection')
+      const scope = context?.agentScope || getAgentScopeContext()
+      const selectionTargets = getCurrentEditTargets(scope).filter((target) => target.type === 'selection')
       const target = args.targetId
-        ? findEditTargetById(args.targetId)
+        ? findEditTargetById(args.targetId, scope)
         : selectionTargets.length === 1 ? selectionTargets[0] : undefined
 
       if (!target || target.type !== 'selection') {
@@ -581,7 +582,7 @@ export function registerBuiltinTools() {
           : '读取选区上下文失败：本轮没有可用的 selection 标签。'
       }
 
-      const tag = findContextTagForEditTarget(target.id)
+      const tag = findContextTagForEditTarget(target.id, scope)
       const initialRange = tag ? getSelectionRange(tag) : undefined
       if (!tag?.filePath || !initialRange) {
         return '读取选区上下文失败：selection 标签缺少文件路径或精确字符范围。'
@@ -589,15 +590,9 @@ export function registerBuiltinTools() {
 
       const openTab = getOpenTabByPath(tag.filePath)
       let content: string
-      let range = initialRange
 
       if (openTab) {
         content = openTab.content
-        range = getCurrentSelectionTargetRange(
-          content,
-          initialRange,
-          getLatestAppliedRangeForSelection(openTab.id, tag),
-        ) || initialRange
       } else {
         try {
           content = await readRememberedMarkdownFileForOpen(tag.filePath)
@@ -607,9 +602,14 @@ export function registerBuiltinTools() {
         }
       }
 
+      if (!tag.selectionDocumentVersion
+        || await createExactContentHash(content) !== tag.selectionDocumentVersion) {
+        return '读取选区上下文失败：发送请求后文档内容已变化或无法核验，请重新选择目标文本。'
+      }
+
       const contextWindow = buildSelectionContextWindow(
         content,
-        range,
+        initialRange,
         /\.(?:md|markdown|mdx)$/i.test(tag.filePath),
         level,
         direction,
@@ -630,7 +630,7 @@ export function registerBuiltinTools() {
         console.debug('[read_selection_context] diagnostics', {
           level,
           direction,
-          selectionRange: [range.from, range.to],
+          selectionRange: [initialRange.from, initialRange.to],
           chunkCount: contextWindow.chunks.length,
           candidateCount: contextWindow.diagnostics.candidates.length,
           selectedCandidateCount: contextWindow.diagnostics.candidates.filter((candidate) => candidate.selected).length,
@@ -639,6 +639,7 @@ export function registerBuiltinTools() {
       }
 
       const parsedWindow = JSON.parse(serializeSelectionContextWindow(contextWindow))
+      context?.onSelectionRead?.(contextWindow.hasTextOutsideSelection)
       return JSON.stringify({
         ...parsedWindow,
         source: {

@@ -47,13 +47,14 @@ describe('SmoothStreamingText', () => {
     })
     vi.spyOn(window, 'matchMedia').mockReturnValue({ matches: false } as MediaQueryList)
     const view = render(<SmoothStreamingText content="Hello" />)
-    const firstWord = view.container.querySelector('.gm-streaming-word')
+    const firstWord = view.container.querySelector('span > span')
     const content = 'Hello world\n第二段🙂'
     view.rerender(<SmoothStreamingText content={content} />)
     for (let i = 0; i < 3; i++) act(() => { frames.shift()?.(i * 16) })
 
     expect(view.container.textContent).toBe(content)
-    expect(view.container.querySelector('.gm-streaming-word')).toBe(firstWord)
+    expect(view.container.querySelector('span > span')).toBe(firstWord)
+    expect(firstWord).not.toHaveClass('gm-streaming-word')
     expect(view.container.querySelectorAll('.gm-streaming-word').length).toBeGreaterThan(1)
   })
 
@@ -90,6 +91,18 @@ describe('SmoothStreamingText', () => {
     view.rerender(<ChatBubble role="assistant" content="开始输出完整回答" isLast streaming={false} />)
     expect(view.container.textContent).toContain('开始输出完整回答')
     expect(view.container.querySelector('.gm-streaming-caret')).toBeNull()
+  })
+
+  it('关闭消息动画时立即显示流式内容并取消待展示帧', () => {
+    vi.spyOn(window, 'matchMedia').mockReturnValue({ matches: false } as MediaQueryList)
+    vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(42)
+    const cancel = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {})
+    const view = render(<ChatBubble role="assistant" content="开" isLast streaming />)
+    view.rerender(<ChatBubble role="assistant" content="开始完整回答" isLast streaming />)
+    view.rerender(<ChatBubble role="assistant" content="开始完整回答" isLast streaming streamingAnimationEnabled={false} />)
+    expect(view.container.textContent).toContain('开始完整回答')
+    expect(view.container.querySelector('.gm-streaming-word')).toBeNull()
+    expect(cancel).toHaveBeenCalledWith(42)
   })
 
   it('只在输出期间测量自然高度，结束及卸载时释放观察器', () => {

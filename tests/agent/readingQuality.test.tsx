@@ -76,7 +76,8 @@ describe('阅读范围路由', () => {
     const decision = makeRoutingDecision('总结当前章节', selectionContext)
     expect(decision.mode).toBe('agent')
     expect(decision.readingScope).toBe('section')
-    expect(decision.candidateTools).toContain('read_selection_context')
+    expect(decision.candidateTools).not.toContain('read_selection_context')
+    expect(decision.required).toContain('selection_context')
     expect(decision.candidateTools).not.toContain('read_context_file')
     expect(decision.candidateTools).not.toContain('search_knowledge')
     expect(decision.answerInstruction).toBe(SECTION_READING_ANSWER_PROMPT)
@@ -211,7 +212,7 @@ describe('阅读来源展示', () => {
       onOpenSource={onOpenSource}
     />)
 
-    fireEvent.click(screen.getByRole('button', { name: '来源 · 1' }))
+    fireEvent.click(screen.getByRole('button', { name: '1 个来源' }))
     fireEvent.click(screen.getByRole('button', { name: /anonymous\.md/ }))
     expect(onOpenSource).toHaveBeenCalledWith(expect.objectContaining({
       filePath: 'C:\\Temp\\anonymous.md',
@@ -246,7 +247,7 @@ describe('阅读来源展示', () => {
       onOpenSource={vi.fn()}
     />)
 
-    fireEvent.click(screen.getByRole('button', { name: '来源 · 1' }))
+    fireEvent.click(screen.getByRole('button', { name: '1 个来源' }))
     expect(screen.getByRole('button', { name: /used\.md/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /unused\.md/ })).not.toBeInTheDocument()
   })
@@ -267,7 +268,7 @@ describe('阅读来源展示', () => {
       onOpenSource={vi.fn()}
     />)
 
-    fireEvent.click(screen.getByRole('button', { name: '来源 · 1' }))
+    fireEvent.click(screen.getByRole('button', { name: '1 个来源' }))
     expect(screen.getByRole('link', { name: /匿名网页/ }))
       .toHaveAttribute('href', 'https://example.com/anonymous')
   })

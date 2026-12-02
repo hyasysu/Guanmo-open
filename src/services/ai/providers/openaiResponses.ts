@@ -201,6 +201,7 @@ export class OpenAIResponsesProvider extends OpenAICompatibleProvider {
         id: typeof data.id === 'string' ? data.id : '',
         content: extractResponseContent(data),
         role: 'assistant',
+        ...(data.status === 'incomplete' ? { incomplete: true } : {}),
         toolCalls: extractResponseToolCalls(data),
         usage: extractUsage(data),
       }

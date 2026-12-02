@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, Database, FolderX, Link2, LoaderCircle, RefreshCw, Trash2 } from 'lucide-react'
@@ -6,8 +6,8 @@ import { Button } from 'animal-island-ui'
 import { FileTree, type FileTreeHandle } from '@/components/file-tree/FileTree'
 import { isTauri } from '@/hooks/useTauri'
 import { useWorkspaceFileTree } from '@/hooks/useWorkspaceFileTree'
-import { useWorkspaceRelinkCheckpointRestore } from '@/hooks/useWorkspaceRelinkCheckpointRestore'
 import { pickDirectory } from '@/services/fileSystem'
+import { getDatabaseRuntimeState, subscribeDatabaseRuntimeState } from '@/services/databaseRuntime'
 import { indexWorkspaceDocuments } from '@/services/workspaceIndex'
 import { toast } from '@/services/toast'
 import { getRuntimeCapabilities } from '@/services/runtimeCapabilities'
@@ -134,7 +134,7 @@ function CollapseAllIcon() {
 }
 
 export function WorkspaceRoots({ onOpenFile }: WorkspaceRootsProps) {
-  useWorkspaceRelinkCheckpointRestore()
+  const { status: databaseStatus } = useSyncExternalStore(subscribeDatabaseRuntimeState, getDatabaseRuntimeState)
   const workspaceRelinkRecovery = useAppStore((state) => state.workspaceRelinkRecovery)
   const {
     workspaceRoots,
@@ -161,6 +161,12 @@ export function WorkspaceRoots({ onOpenFile }: WorkspaceRootsProps) {
   const browserFileSystem = getRuntimeCapabilities().browserFileSystem
 
   useEffect(() => () => { relocationSequence.current += 1 }, [])
+  useEffect(() => {
+    if (!isTauri() || databaseStatus !== 'ready') return
+    void import('@/services/workspaceRelinkCheckpoint').then(({ restoreWorkspaceRelinkCheckpoints }) =>
+      restoreWorkspaceRelinkCheckpoints(),
+    ).catch((error: unknown) => console.warn('[Workspace] Could not restore relocation:', error))
+  }, [databaseStatus])
   useEffect(() => {
     if (!relocation) return
     const onKey = (event: KeyboardEvent) => {

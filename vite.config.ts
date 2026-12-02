@@ -1,12 +1,34 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'path'
+import postcss from 'postcss'
 import { addWebCsp } from './scripts/webCsp'
 
 export default defineConfig(({ mode, command }) => ({
   base: './',
+  define: {
+    __GUANMO_DEBUG_BRIDGE_RELEASE_TEST__: JSON.stringify(
+      command === 'build'
+      && mode === 'desktop-debug-bridge'
+      && process.env.VITE_GUANMO_DEBUG_BRIDGE === '1'
+      && Boolean(process.env.VITE_GUANMO_DEBUG_BRIDGE_SESSION_ID),
+    ),
+  },
   plugins: [
     react(),
+    {
+      name: 'guanmo-web-desktop-settings-css',
+      enforce: 'pre',
+      transform(code, id) {
+        if (mode !== 'web' || !id.replaceAll('\\', '/').endsWith('/src/styles/global.css')) return
+        const root = postcss.parse(code)
+        const desktopOnly = /\.(?:gm-mode-prewarm(?:[\w-]*)?|gm-usage-[\w-]+|gm-reading-mark-[\w-]+|gm-memory-[\w-]+|gm-animal-table|gm-legacy-[\w-]+|gm-kb-[\w-]+)(?![\w-])/
+        root.walkRules((rule) => {
+          if (rule.selectors.every((selector) => desktopOnly.test(selector))) rule.remove()
+        })
+        return { code: root.toString(), map: null }
+      },
+    },
     {
       name: 'guanmo-build-mode',
       config(config) {
@@ -15,12 +37,23 @@ export default defineConfig(({ mode, command }) => ({
           ? [
               ...Object.keys(config.resolve?.alias ?? {}).filter((alias) => alias.startsWith('@/'))
                 .map((alias) => `!./src/${alias.slice(2)}.{ts,tsx}`),
-              // The settings entry and desktop-only children are not direct @/ aliases.
-              '!./src/features/settings/{SettingsPage,ThemeManager,DiagnosticsSettings,DesktopApiKeyControl,UsageReceiptDialog,AdvancedTimeoutSettings,MemoryExtractionStatus,MemoryExtractionSimulator,PreviewScrollSettings,StatusDisplaySettings}.tsx',
+              '!./src/features/settings/SettingsPage.tsx',
+              '!./src/features/settings/UsageActivity.tsx',
+              '!./src/features/settings/UsageReceiptDialog.tsx',
+              '!./src/features/settings/usageReceipt.ts',
+              '!./src/features/settings/StatusDisplaySettings.tsx',
+              '!./src/features/settings/MemoryExtractionStatus.tsx',
+              '!./src/features/settings/MemoryExtractionSimulator.tsx',
+              '!./src/features/settings/KnowledgeBaseManager.tsx',
+              '!./src/features/settings/DiagnosticsSettings.tsx',
+              '!./src/features/settings/DesktopApiKeyControl.tsx',
+              '!./src/features/settings/AdvancedTimeoutSettings.tsx',
               '!./src/components/reading-artifacts/**',
               '!./src/components/update/**',
               '!./src/components/legacy/**',
+              '!./src/components/layout/TitleBar.tsx',
               '!./src/App.tsx',
+              '!./src/main.tsx',
             ]
           : [])
       },
@@ -117,6 +150,8 @@ export default defineConfig(({ mode, command }) => ({
     },
   },
   build: {
+    outDir: mode === 'desktop-debug-bridge' ? 'dist-debug-bridge' : 'dist',
+    assetsInlineLimit: mode === 'web' ? (filePath) => /\.(?:woff2?|ttf)$/i.test(filePath) ? false : undefined : 4096,
     cssCodeSplit: mode !== 'web',
     rollupOptions: {
       output: {

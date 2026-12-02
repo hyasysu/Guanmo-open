@@ -402,7 +402,9 @@ function App() {
   useUsageTracking(appReady)
 
   useEffect(() => {
-    if (!import.meta.env.DEV || import.meta.env.VITE_GUANMO_DEBUG_BRIDGE !== '1' || !isTauri()) return
+    if (!(typeof __GUANMO_DEBUG_BRIDGE_RELEASE_TEST__ === 'boolean' && __GUANMO_DEBUG_BRIDGE_RELEASE_TEST__)
+      && !(import.meta.env.DEV && import.meta.env.VITE_GUANMO_DEBUG_BRIDGE === '1')) return
+    if (!isTauri()) return
     let cancelled = false
     let uninstall: (() => void) | null = null
     let unregister: (() => void) | null = null
@@ -478,6 +480,7 @@ function App() {
   useEffect(() => {
     let cancelled = false
     let stopReadingReminderRuntime: (() => void) | undefined
+    let stopProactiveCareRuntime: (() => void) | undefined
     let stopAiPanelPreload: (() => void) | undefined
     let stopRagWarmup: (() => void) | undefined
     async function init() {
@@ -559,6 +562,14 @@ function App() {
             : waitForStartupPoint('app-shell-first-visible')
           void surfaceReady.then(async () => {
             if (cancelled) return
+            try {
+              const { startProactiveCareRuntime } = await import('./services/proactiveCareRuntime')
+              if (cancelled) return
+              stopProactiveCareRuntime = await startProactiveCareRuntime()
+            } catch {
+              console.warn('[ProactiveCare] runtime startup failed')
+            }
+            if (cancelled) return
             await ensureSettingsSecretsHydrated()
             const currentAi = useSettingsStore.getState().ai
             if (!(hasApiCredential(currentAi) || isLocalApi(currentAi.baseUrl)) || !currentAi.baseUrl || !currentAi.chatModel) return
@@ -596,6 +607,7 @@ function App() {
     return () => {
       cancelled = true
       stopReadingReminderRuntime?.()
+      stopProactiveCareRuntime?.()
       stopAiPanelPreload?.()
       stopRagWarmup?.()
     }

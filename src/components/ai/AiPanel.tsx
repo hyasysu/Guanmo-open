@@ -1,3 +1,5 @@
+import './aiChatLayout.css'
+import { Brain, FileText, Globe, Check, CircleAlert, CirclePause } from 'lucide-react'
 import { memo, useId, useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, type CSSProperties, type PointerEventHandler } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { motion } from 'motion/react'
@@ -5,7 +7,7 @@ import { useAppStore } from '@/stores/appStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import type { RagSource, TimelineItem, PendingEdit } from '@/stores/chatStore'
-import { useAiChat } from '@/hooks/useAiChat'
+import { canRetrySelectionAnswer, useAiChat } from '@/hooks/useAiChat'
 import { useDebugBridgeCommands } from '@/hooks/useDebugBridgeCommands'
 import { Button } from 'animal-island-ui'
 import ReactMarkdown, { type Components } from 'react-markdown'
@@ -19,7 +21,6 @@ import { ContextMenu, ContextMenuItem } from '@/components/common/ContextMenu'
 import { readRememberedMarkdownFileForOpen } from '@/services/markdownFileOpenPolicy'
 import { describeFileOperationError } from '@/services/fileOperationErrors'
 import { useEditorStore } from '@/stores/editorStore'
-import { deleteConversationSession, hasPersistedConversationTurn } from '@/services/agent/conversationCommands'
 import { isSameFilePath } from '@/services/pathIdentity'
 import { toast } from '@/services/toast'
 import type {
@@ -32,7 +33,7 @@ import type {
 } from '@/services/ai/types'
 import { resolveStoredSourceReferences, type SourceReferenceId } from '@/services/ai/sourceReferences'
 import { buildOriginalSelections, type OriginalSelectionSnapshot } from '@/services/originalSelections'
-import { addFileContextTag, addSelectionContextTag, AI_SHORTCUT_SUBMIT_EVENT } from '@/services/aiContext'
+import { addFileContextTag, addSelectionContextTag, AI_SHORTCUT_SUBMIT_EVENT, clearPendingAiShortcut, hasPendingAiShortcut } from '@/services/aiContext'
 import {
   consumePendingPanelNavigation,
   OPEN_AI_CHAT_EVENT,
@@ -48,7 +49,7 @@ import {
 import { applyPendingEditCommand } from '@/services/pendingEditCommand'
 import { saveAssistantMessageAsMarkdown } from '@/services/assistantMessageExport'
 import { ReadingArtifactCenter } from '@/components/reading-artifacts/ReadingArtifactCenter'
-import { getEffectiveReadingArtifactSource, getReadingArtifactRelinkProjection, resolveRelinkedAiAnchor, type ReadingArtifactDocumentRef, type ReadingArtifactLocation } from '@/services/readingArtifactCenter'
+import { resolveRelinkedAiAnchor, type ReadingArtifactDocumentRef, type ReadingArtifactLocation } from '@/services/readingArtifactCenter'
 import { useReadingArtifactsStore, type ReadingArtifactFilter } from '@/stores/readingArtifactsStore'
 import {
   type ReadingArtifact,
@@ -61,9 +62,12 @@ import {
   getReadingArtifactReferences,
   buildReadingArtifactReferences,
   resolveAnnotationPosition,
+  getEffectiveReadingArtifactSource,
+  getReadingArtifactRelinkProjection,
   loadReadingArtifactItemByKeyCommand,
   loadReadingArtifactItemsPageCommand,
 } from '@/services/agent/artifactCommands'
+import { loadConversationMessages } from '@/services/agent/conversationCommands'
 import {
   cancelReadingReminder,
   deleteReadingReminder,
@@ -94,9 +98,8 @@ type AiPanelProps = {
 }
 
 const COMPACT_REPLY_TOP_INSET_PX = 72
-const REPLY_BOTTOM_GAP_PX = 16
-const STREAM_SCROLL_DURATION_MS = 600
-const SAVE_CONTROLS_HIDE_DELAY_MS = 700
+const REPLY_BOTTOM_GAP_PX = 32
+let fullscreenChatScrollAnchor: { sessionId: string; messageId?: string; offset: number; scrollTop: number } | null = null
 const SEND_ANIMATION_DURATION_MS = 260
 const SEND_ANIMATION_FADE_MS = 120
 const SEND_ANIMATION_REVEAL_MS = 360
@@ -239,11 +242,15 @@ function waitForDebugAiOutcome(
 export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }: AiPanelProps = {}) {
   const toggleAiPanel = useAppStore((s) => s.toggleAiPanel)
   const aiPanelOpen = useAppStore((s) => s.aiPanelOpen)
-  const { messages, streaming, error, timeline, sendMessage, cancelStream } = useAiChat()
+  const { messages, streaming, error, timeline, sendMessage, retrySelectionAnswer, cancelStream } = useAiChat()
+  const retryingMessageId = useChatStore((state) => state.retryingMessageId)
   const databaseEnabled = getRuntimeCapabilities().database
   const assistantVisualId = useSettingsStore((s) => s.appearance.assistantVisualId)
   const assistantFontSize = useSettingsStore((s) => s.appearance.aiAssistantFontSize)
+  const assistantNameSetting = useSettingsStore((s) => s.appearance.aiAssistantName)
+  const assistantName = assistantNameSetting.trim() || 'Momo'
   const sendMessageAnimationEnabled = useSettingsStore((s) => s.appearance.sendMessageAnimationEnabled)
+  const currentSessionId = useChatStore((s) => s.currentSessionId)
   const setDraftInput = useChatStore((s) => s.setDraftInput)
   const clearMessages = useChatStore((s) => s.clearMessages)
   const hasMoreHistory = useChatStore((s) => s.hasMoreHistory)
@@ -257,8 +264,9 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
   const [compactComposerHeight, setCompactComposerHeight] = useState(0)
   const autoFollowRef = useRef(true)
   const scrollFrameRef = useRef<number | null>(null)
-  const streamAnimationFrameRef = useRef<number | null>(null)
+  const scheduleChatScrollRef = useRef<(() => void) | null>(null)
   const streamingMessageIdRef = useRef<string | null>(null)
+  const streamingReplyBottomRef = useRef<number | null>(null)
   const compactReplyAnchoredRef = useRef(false)
   const programmaticScrollUntilRef = useRef(0)
   const streamingRef = useRef(streaming)
@@ -282,10 +290,52 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
   const [reasoningMode, setReasoningMode] = useState<'off' | 'on'>('off')
   const [resetManualToggle, setResetManualToggle] = useState(0)
   const [panelView, setPanelView] = useState<AiPanelView>('chat')
+  const [agentTimelineOpen, setAgentTimelineOpen] = useState(false)
+  const [timelineSessionId, setTimelineSessionId] = useState(currentSessionId)
+  const agentTimelineTriggerRef = useRef<HTMLButtonElement>(null)
+  const agentTimelineDialogRef = useRef<HTMLDivElement>(null)
+  const agentTimelineDialogId = useId()
+  const timelineSessionMatches = timelineSessionId === currentSessionId
+  const latestUserIndex = visibleMessages.reduce((last, message, index) => message.role === 'user' ? index : last, -1)
+  const pendingConfirmation = visibleMessages.slice(latestUserIndex + 1).some((message) => message.role === 'assistant' && (!message.sessionId || message.sessionId === currentSessionId) && (message.editConfirmation?.status === 'pending' || message.actionProposal?.status === 'pending'))
+  const latestTimelineType = timelineSessionMatches ? timeline[timeline.length - 1]?.type : undefined
+  const agentStatus = pendingConfirmation ? '待确认' : error || latestTimelineType === 'error' ? '异常'
+    : !streaming ? (latestTimelineType === 'done' ? '已完成' : latestTimelineType === 'cancelled' ? '已取消' : '就绪') : latestTimelineType === 'answer_streaming' ? '回复中'
+      : latestTimelineType === 'index_initializing' || latestTimelineType === 'local_search_start' || latestTimelineType === 'web_search_start' ? '执行中' : '思考中'
   const [inputFocusRequest, setInputFocusRequest] = useState(0)
   const [artifactsVisited, setArtifactsVisited] = useState(false)
   useEffect(() => { if (panelView === 'artifacts') setArtifactsVisited(true) }, [panelView])
   useEffect(() => { reportAiPanelView(panelView) }, [panelView])
+  useEffect(() => {
+    if (timelineSessionMatches) return
+    setTimelineSessionId(currentSessionId)
+    setAgentTimelineOpen(false)
+  }, [currentSessionId, timelineSessionMatches])
+  useEffect(() => {
+    if (panelView !== 'chat' || agentStatus === '就绪') setAgentTimelineOpen(false)
+  }, [panelView, agentStatus])
+  useEffect(() => {
+    if (!agentTimelineOpen) return
+    agentTimelineDialogRef.current?.focus()
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Node)) return
+      if (agentTimelineDialogRef.current?.contains(event.target) || agentTimelineTriggerRef.current?.contains(event.target)) return
+      setAgentTimelineOpen(false)
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      setAgentTimelineOpen(false)
+      agentTimelineTriggerRef.current?.focus()
+    }
+    document.addEventListener('pointerdown', handlePointerDown, true)
+    document.addEventListener('keydown', handleKeyDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true)
+      document.removeEventListener('keydown', handleKeyDown, true)
+    }
+  }, [agentTimelineOpen])
   const [artifactFocusKey, setArtifactFocusKey] = useState<string | null>(null)
   const [reminders, setReminders] = useState<ReadingReminder[]>([])
   const [remindersLoading, setRemindersLoading] = useState(false)
@@ -486,32 +536,42 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
     return el.scrollHeight - el.scrollTop - el.clientHeight < 50
   }, [])
 
-  const scrollCompactReply = useCallback((container: HTMLElement, target: number | (() => number)) => {
-    if (streamAnimationFrameRef.current !== null) cancelAnimationFrame(streamAnimationFrameRef.current)
-    programmaticScrollUntilRef.current = Date.now() + STREAM_SCROLL_DURATION_MS + 120
-    if (prefersReducedMotion()) {
-      streamAnimationFrameRef.current = null
-      container.scrollTo({ top: typeof target === 'function' ? target() : target, behavior: 'instant' })
-      return
-    }
-    const startTop = container.scrollTop
-    const startTime = performance.now()
-    const animate = (time: number) => {
-      const progress = Math.max(0, Math.min(1, (time - startTime) / STREAM_SCROLL_DURATION_MS))
-      const top = typeof target === 'function' ? target() : target
-      container.scrollTop = startTop + (top - startTop) * (1 - (1 - progress) ** 3)
-      streamAnimationFrameRef.current = progress < 1 ? requestAnimationFrame(animate) : null
-    }
-    streamAnimationFrameRef.current = requestAnimationFrame(animate)
-  }, [])
-
   useEffect(() => {
     streamingRef.current = streaming
   }, [streaming])
 
-  useEffect(() => () => {
-    if (streamAnimationFrameRef.current !== null) cancelAnimationFrame(streamAnimationFrameRef.current)
-  }, [])
+  useLayoutEffect(() => {
+    const container = chatContainerRef.current
+    if (!container) return
+    const fullscreen = useAppStore.getState().isFullscreen
+    const resumedAnchor = fullscreenChatScrollAnchor
+    if (resumedAnchor && resumedAnchor.sessionId !== currentSessionId) fullscreenChatScrollAnchor = null
+    if (resumedAnchor?.sessionId === currentSessionId) {
+      const message = Array.from(container.querySelectorAll<HTMLElement>('[data-chat-message-id]'))
+        .find((element) => element.dataset.chatMessageId === resumedAnchor.messageId)
+      autoFollowRef.current = false
+      streamScrollInterruptedRef.current = true
+      programmaticScrollUntilRef.current = Date.now() + 120
+      const viewportTop = container.getBoundingClientRect().top + (fullscreen ? COMPACT_REPLY_TOP_INSET_PX : 0)
+      container.scrollTop = message
+        ? container.scrollTop + message.getBoundingClientRect().top - viewportTop - resumedAnchor.offset
+        : resumedAnchor.scrollTop
+    }
+
+    return () => {
+      if (fullscreen === useAppStore.getState().isFullscreen || autoFollowRef.current
+        || !container.classList.contains('gm-ai-chat-viewport')) return
+      const viewportTop = container.getBoundingClientRect().top + (fullscreen ? COMPACT_REPLY_TOP_INSET_PX : 0)
+      const message = Array.from(container.querySelectorAll<HTMLElement>('[data-chat-message-id]'))
+        .find((element) => element.getBoundingClientRect().bottom > viewportTop)
+      fullscreenChatScrollAnchor = {
+        sessionId: currentSessionId,
+        messageId: message?.dataset.chatMessageId,
+        offset: message ? message.getBoundingClientRect().top - viewportTop : 0,
+        scrollTop: container.scrollTop,
+      }
+    }
+  }, [currentSessionId])
 
   // 监听用户手动滚动：滚到底部恢复跟随，滚离底部关闭跟随
   useEffect(() => {
@@ -522,12 +582,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
         && (sendAnimationRef.current.phase !== 'waiting' || Date.now() >= programmaticScrollUntilRef.current)) {
         finishSendAnimation('cancelled')
       }
-      if (!streamingRef.current && streamAnimationFrameRef.current === null && scrollFrameRef.current === null) return
-      if (streamAnimationFrameRef.current !== null) {
-        cancelAnimationFrame(streamAnimationFrameRef.current)
-        streamAnimationFrameRef.current = null
-        programmaticScrollUntilRef.current = 0
-      }
+      if (!streamingRef.current && scrollFrameRef.current === null) return
       autoFollowRef.current = false
       streamScrollInterruptedRef.current = true
       if (scrollFrameRef.current !== null) {
@@ -543,7 +598,10 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       }
       if (Date.now() < programmaticScrollUntilRef.current) return
       autoFollowRef.current = isAtBottom()
-      if (streamingRef.current && autoFollowRef.current) streamScrollInterruptedRef.current = false
+      if (autoFollowRef.current) {
+        fullscreenChatScrollAnchor = null
+        if (streamingRef.current) streamScrollInterruptedRef.current = false
+      }
     }
     el.addEventListener('wheel', stopStreamingFollow, { passive: true })
     el.addEventListener('touchstart', stopStreamingFollow, { passive: true })
@@ -560,12 +618,19 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
   useEffect(() => {
     const container = chatContainerRef.current
     if (!container || typeof ResizeObserver === 'undefined') return
-    const composer = fullscreenDragHandleProps
-      ? container.parentElement?.querySelector<HTMLElement>('[data-ai-prompt-composer]')
-      : null
-    const observer = new ResizeObserver(() => {
-      if (composer) setCompactComposerHeight(composer.getBoundingClientRect().height)
-      setChatViewportVersion((version) => version + 1)
+    const composer = container.parentElement?.querySelector<HTMLElement>('[data-ai-prompt-composer]')
+    const preserveReplyHeight = () => {
+      if (!streaming || !reply) return
+      const height = reply.getBoundingClientRect().height
+      if (height > (parseFloat(reply.style.minHeight) || 0)) reply.style.minHeight = `${height}px`
+    }
+    const observer = new ResizeObserver((entries) => {
+      preserveReplyHeight()
+      if (entries.some((entry) => entry.target === container || entry.target === composer)) {
+        if (composer) setCompactComposerHeight(composer.getBoundingClientRect().height)
+        setChatViewportVersion((version) => version + 1)
+      }
+      if (reply && entries.some((entry) => entry.target === reply)) scheduleChatScrollRef.current?.()
     })
     observer.observe(container)
     if (composer) observer.observe(composer)
@@ -573,111 +638,95 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       ? container.querySelector<HTMLElement>('[data-chat-streaming="true"]')
       : Array.from(container.querySelectorAll<HTMLElement>('[data-chat-message-id]'))
         .find((element) => element.dataset.chatMessageId === streamingMessageIdRef.current)
-    if (reply) observer.observe(reply)
+    if (reply) {
+      preserveReplyHeight()
+      observer.observe(reply)
+    }
     return () => observer.disconnect()
   }, [fullscreenDragHandleProps, panelView, streaming, visibleMessages.length])
 
   // 合并同一帧内的滚动，避免长文本流式更新时反复触发布局。
   useEffect(() => {
-    if (streamScrollInterruptedRef.current) return
-    if (!autoFollowRef.current) return
-    const container = chatContainerRef.current
-    if (!container) return
-    if (streaming && pendingOutgoingMessageCountRef.current !== null
-      && visibleMessages.length <= pendingOutgoingMessageCountRef.current) return
-    const lastMessage = visibleMessages[visibleMessages.length - 1]
-    const lastMessageKey = lastMessage
-      ? lastMessage.id || `${lastMessage.role}-${lastMessage.sessionId || 'live'}-${lastMessage.timestamp || visibleMessages.length - 1}`
-      : null
-    const isAssistantStreaming = Boolean(streaming && lastMessage?.role === 'assistant' && lastMessageKey)
-    if (streaming && pendingOutgoingMessageCountRef.current !== null && !isAssistantStreaming) return
+    const scheduleScroll = () => {
+      if (streamScrollInterruptedRef.current) return
+      if (!autoFollowRef.current) return
+      const container = chatContainerRef.current
+      if (!container) return
+      if (streaming && pendingOutgoingMessageCountRef.current !== null
+        && visibleMessages.length <= pendingOutgoingMessageCountRef.current) return
+      const lastMessage = visibleMessages[visibleMessages.length - 1]
+      const lastMessageKey = lastMessage
+        ? lastMessage.id || `${lastMessage.role}-${lastMessage.sessionId || 'live'}-${lastMessage.timestamp || visibleMessages.length - 1}`
+        : null
+      const isAssistantStreaming = Boolean(streaming && lastMessage?.role === 'assistant' && lastMessageKey)
+      if (streaming && pendingOutgoingMessageCountRef.current !== null && !isAssistantStreaming) return
 
-    if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current)
-    scrollFrameRef.current = requestAnimationFrame(() => {
-      scrollFrameRef.current = null
-      const topInset = fullscreenDragHandleProps ? COMPACT_REPLY_TOP_INSET_PX : 0
-      const viewportTop = container.getBoundingClientRect().top + container.clientTop + topInset
-      const viewportBottom = container.getBoundingClientRect().top + container.clientTop + container.clientHeight
-        - (fullscreenDragHandleProps ? compactComposerHeight : 0)
-      if (isAssistantStreaming && lastMessageKey) {
-        const reply = container.querySelector<HTMLElement>('[data-chat-streaming="true"]')
-        if (!reply) return
-        if (pendingOutgoingMessageCountRef.current !== null) {
+      if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current)
+      scrollFrameRef.current = requestAnimationFrame(() => {
+        scrollFrameRef.current = null
+        const topInset = fullscreenDragHandleProps ? COMPACT_REPLY_TOP_INSET_PX : 0
+        const viewportTop = container.getBoundingClientRect().top + container.clientTop + topInset
+        const viewportBottom = container.getBoundingClientRect().top + container.clientTop + container.clientHeight
+          - compactComposerHeight
+        if (isAssistantStreaming && lastMessageKey) {
+          const reply = container.querySelector<HTMLElement>('[data-chat-streaming="true"]')
+          if (!reply) return
+          if (streamingMessageIdRef.current !== lastMessageKey) {
+            streamingMessageIdRef.current = lastMessageKey
+            streamingReplyBottomRef.current = null
+            compactReplyAnchoredRef.current = false
+          }
           pendingOutgoingMessageCountRef.current = null
-          streamingMessageIdRef.current = lastMessageKey
-          compactReplyAnchoredRef.current = false
+          if (compactReplyAnchoredRef.current) return
           const rect = reply.getBoundingClientRect()
-          if (rect.height > Math.max(0, viewportBottom - viewportTop)) {
-            compactReplyAnchoredRef.current = true
-            scrollCompactReply(container, Math.max(0, container.scrollTop + rect.top - viewportTop))
+          streamingReplyBottomRef.current = rect.bottom
+          const available = Math.max(0, rect.top - viewportTop)
+          const distance = Math.min(available, Math.max(0, rect.bottom + REPLY_BOTTOM_GAP_PX - viewportBottom))
+          if (distance > 0) {
+            programmaticScrollUntilRef.current = Date.now() + 120
+            container.scrollTo({ top: container.scrollTop + distance })
+          }
+          if (available <= distance + 0.5) compactReplyAnchoredRef.current = true
+          return
+        }
+        if (streamingMessageIdRef.current !== null) {
+          if (streamingMessageIdRef.current !== lastMessageKey) {
+            streamingMessageIdRef.current = null
+            streamingReplyBottomRef.current = null
+            compactReplyAnchoredRef.current = false
+          } else {
+            const completedReply = Array.from(container.querySelectorAll<HTMLElement>('[data-chat-message-id]'))
+              .find((element) => element.dataset.chatMessageId === streamingMessageIdRef.current)
+            const previousBottom = streamingReplyBottomRef.current
+            if (completedReply && previousBottom !== null) {
+              const rect = completedReply.getBoundingClientRect()
+              if (rect.bottom > previousBottom && !compactReplyAnchoredRef.current
+                && autoFollowRef.current && !streamScrollInterruptedRef.current) {
+                const distance = Math.max(0, rect.bottom + REPLY_BOTTOM_GAP_PX - viewportBottom)
+                if (distance > 0) {
+                  programmaticScrollUntilRef.current = Date.now() + 120
+                  container.scrollTo({ top: container.scrollTop + distance })
+                }
+              }
+              streamingReplyBottomRef.current = rect.bottom
+            }
             return
           }
-          const distance = Math.max(0, rect.bottom + REPLY_BOTTOM_GAP_PX - viewportBottom)
-          if (distance > 0) {
-            programmaticScrollUntilRef.current = Date.now() + 120
-            container.scrollTo({ top: container.scrollTop + distance })
-          }
-          return
         }
-        if (streamingMessageIdRef.current !== lastMessageKey) {
-          streamingMessageIdRef.current = lastMessageKey
-          compactReplyAnchoredRef.current = false
-        }
-        if (!compactReplyAnchoredRef.current && reply.getBoundingClientRect().height > Math.max(0, viewportBottom - viewportTop)) {
-          compactReplyAnchoredRef.current = true
-          const top = Math.max(0, container.scrollTop + reply.getBoundingClientRect().top - container.getBoundingClientRect().top - container.clientTop - topInset)
-          scrollCompactReply(container, top)
-        } else if (!fullscreenDragHandleProps && !compactReplyAnchoredRef.current) {
-          const rect = reply.getBoundingClientRect()
-          const firstLineBottom = rect.top + Math.min(rect.height, 48)
-          const distance = Math.max(0, firstLineBottom + REPLY_BOTTOM_GAP_PX - viewportBottom)
-          if (distance > 0) {
-            programmaticScrollUntilRef.current = Date.now() + 120
-            container.scrollTo({ top: container.scrollTop + distance })
-          }
-        }
-        return
-      }
-      if (streamingMessageIdRef.current !== null) {
-        if (streamingMessageIdRef.current !== lastMessageKey) {
-          if (streamAnimationFrameRef.current !== null) cancelAnimationFrame(streamAnimationFrameRef.current)
-          streamAnimationFrameRef.current = null
-          streamingMessageIdRef.current = null
-          return
-        }
-        if (compactReplyAnchoredRef.current) return
-        if (streamAnimationFrameRef.current !== null) return
-        const reply = Array.from(container.querySelectorAll<HTMLElement>('[data-chat-message-id]'))
-          .find((element) => element.dataset.chatMessageId === streamingMessageIdRef.current)
-        if (!reply) {
-          streamingMessageIdRef.current = null
-          return
-        }
-        const getTarget = () => {
-          const top = container.getBoundingClientRect().top + container.clientTop + topInset
-          const bottom = container.getBoundingClientRect().top + container.clientTop + container.clientHeight
-            - (fullscreenDragHandleProps ? compactComposerHeight : 0)
-          const rect = reply.getBoundingClientRect()
-          const distance = rect.height > Math.max(0, bottom - top) || rect.top < top
-            ? rect.top - top
-            : Math.min(Math.max(0, rect.bottom + REPLY_BOTTOM_GAP_PX - bottom), Math.max(0, rect.top - top))
-          return Math.max(0, container.scrollTop + distance)
-        }
-        const rect = reply.getBoundingClientRect()
-        if (rect.height > Math.max(0, viewportBottom - viewportTop)) compactReplyAnchoredRef.current = true
-        if (Math.abs(getTarget() - container.scrollTop) > 0.5) scrollCompactReply(container, getTarget)
-        return
-      }
-      programmaticScrollUntilRef.current = Date.now() + 120
-      container.scrollTo({ top: container.scrollHeight })
-    })
+        programmaticScrollUntilRef.current = Date.now() + 120
+        container.scrollTo({ top: container.scrollHeight })
+      })
+    }
+    scheduleChatScrollRef.current = scheduleScroll
+    scheduleScroll()
     return () => {
+      scheduleChatScrollRef.current = null
       if (scrollFrameRef.current !== null) {
         cancelAnimationFrame(scrollFrameRef.current)
         scrollFrameRef.current = null
       }
     }
-  }, [visibleMessages, streaming, fullscreenDragHandleProps, chatViewportVersion, compactComposerHeight, scrollCompactReply])
+  }, [visibleMessages, streaming, fullscreenDragHandleProps, chatViewportVersion, compactComposerHeight])
 
   // 发送后的自动滚动完成后，再测量气泡并启动形变。
   useEffect(() => {
@@ -767,10 +816,6 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
     const currentDraft = chatState.draftInput
     const currentContextTags = chatState.contextTags
     if ((!currentDraft.trim() && currentContextTags.length === 0) || chatState.streaming) return
-    if (streamAnimationFrameRef.current !== null) {
-      cancelAnimationFrame(streamAnimationFrameRef.current)
-      streamAnimationFrameRef.current = null
-    }
     if (source && sendMessageAnimationEnabled && !prefersReducedMotion()) {
       const sourceRect = source.getBoundingClientRect()
       const sourceX = sourceRect.left + sourceRect.width / 2
@@ -800,10 +845,14 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
         }
       }, 1000)
     }
+    const previousReply = chatContainerRef.current?.querySelector<HTMLElement>('[data-chat-message-id][style*="min-height"]')
+    if (previousReply) previousReply.style.minHeight = ''
+    fullscreenChatScrollAnchor = null
     autoFollowRef.current = true
     streamScrollInterruptedRef.current = false
     pendingOutgoingMessageCountRef.current = chatState.messages.filter((msg) => !msg.hidden).length
     streamingMessageIdRef.current = null
+    streamingReplyBottomRef.current = null
     compactReplyAnchoredRef.current = false
     sendMessage(currentDraft, undefined, currentContextTags.length > 0 ? currentContextTags : undefined, undefined, reasoningMode)
     setDraftInput('')
@@ -815,6 +864,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
 
   useEffect(() => {
     const handleShortcutSubmit = () => {
+      clearPendingAiShortcut()
       if (panelView !== 'chat') flushSync(() => setPanelView('chat'))
       handleSend()
     }
@@ -824,11 +874,10 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
 
   // 挂载时检查是否有待发送的快捷提问（解决首次使用时事件监听器未注册的问题）
   useEffect(() => {
-    const chatState = useChatStore.getState()
-    if (chatState.draftInput.trim() && useSettingsStore.getState().editor.autoSendAiShortcut) {
+    if (hasPendingAiShortcut()) {
       // 延迟发送，确保事件监听器已注册
       const timer = window.setTimeout(() => {
-        window.dispatchEvent(new Event(AI_SHORTCUT_SUBMIT_EVENT))
+        if (hasPendingAiShortcut()) window.dispatchEvent(new Event(AI_SHORTCUT_SUBMIT_EVENT))
       }, 100)
       return () => window.clearTimeout(timer)
     }
@@ -1082,7 +1131,8 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
     }
   }, [databaseEnabled, saveArtifactFromMessage])
 
-  useDebugBridgeCommands(import.meta.env.DEV && import.meta.env.VITE_GUANMO_DEBUG_BRIDGE === '1' ? {
+  useDebugBridgeCommands(((typeof __GUANMO_DEBUG_BRIDGE_RELEASE_TEST__ === 'boolean' && __GUANMO_DEBUG_BRIDGE_RELEASE_TEST__)
+    || (import.meta.env.DEV && import.meta.env.VITE_GUANMO_DEBUG_BRIDGE === '1')) ? {
     'ai.context.selection': (args) => {
       if (!isRecord(args) || typeof args.tabId !== 'string'
         || typeof args.from !== 'number' || !Number.isInteger(args.from)
@@ -1211,7 +1261,9 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       let persistenceError: string | undefined
       try {
         await useChatStore.getState().saveCurrentSession()
-        persisted = await hasPersistedConversationTurn(sessionId, outcome.user.id, outcome.assistant.id)
+        const rows = await loadConversationMessages(sessionId)
+        persisted = rows.some((row) => row.id === outcome.user.id && row.role === 'user')
+          && rows.some((row) => row.id === outcome.assistant.id && row.role === 'assistant' && row.parent_id === outcome.user.id)
       } catch (error) {
         persistenceError = error instanceof Error ? error.message : 'Chat persistence check failed'
       }
@@ -1340,22 +1392,6 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
     },
   } : undefined)
 
-  const handleDeleteSession = useCallback(async (sessionId: string) => {
-    if (!databaseEnabled) {
-      toast.error('历史会话仅桌面版可用')
-      return
-    }
-    const confirmed = window.confirm('确认删除这组历史会话吗？删除后不可恢复。')
-    if (!confirmed) return
-    try {
-      await deleteConversationSession(sessionId)
-      useChatStore.getState().removeSessionMessages(sessionId)
-      toast.success('历史会话已删除')
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除历史会话失败')
-    }
-  }, [databaseEnabled])
-
   const sendMorphMotion = sendAnimation ? createMorphingSurfaceMotion(
     {
       left: sendAnimation.sourceX - SEND_ANIMATION_POINT_SIZE / 2,
@@ -1370,7 +1406,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       top: sendAnimation.targetTop,
       width: sendAnimation.targetWidth,
       height: sendAnimation.targetHeight,
-      borderRadius: sendAnimation.phase === 'waiting' ? SEND_ANIMATION_POINT_SIZE / 2 : 16,
+      borderRadius: sendAnimation.phase === 'waiting' ? SEND_ANIMATION_POINT_SIZE / 2 : 12,
       padding: 0,
     },
     false,
@@ -1397,7 +1433,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       {/* Header */}
       <div
         className={`flex items-center ${
-          fullscreenDragHandleProps ? 'absolute inset-x-0 top-0 z-30 h-6 cursor-grab touch-none bg-transparent px-3 active:cursor-grabbing' : 'relative z-10 h-10 border-b border-gm-border-subtle bg-gm-surface px-4'
+          fullscreenDragHandleProps ? 'absolute inset-x-0 top-0 z-30 h-6 cursor-grab touch-none bg-transparent px-3 active:cursor-grabbing' : 'gm-panel-toolbar relative z-10 px-3'
         }`}
         aria-label={fullscreenDragHandleProps ? '拖动 AI 助手' : undefined}
         data-fullscreen-ai-drag-handle={fullscreenDragHandleProps ? '' : undefined}
@@ -1421,23 +1457,39 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
               {panelView === 'artifacts' ? '阅读成果' : panelView === 'reminders' ? '阅读提醒' : 'AI 助手'}
             </span>
           )}
-          {streaming && !fullscreenDragHandleProps && (
-            <span className="text-caption text-gm-primary animate-pulse">
-              <span>生成中...</span>
-            </span>
-          )}
+
         </div>
         {!fullscreenDragHandleProps && <div className="flex-1" />}
-        <div className={`flex items-center ${fullscreenDragHandleProps ? 'pointer-events-none ml-auto [&_button]:pointer-events-auto' : ''}`} onPointerDown={(e) => e.stopPropagation()}>
-          {!fullscreenDragHandleProps && panelView === 'chat' && messages.length > 0 && (
+        <div className={`flex items-center ${fullscreenDragHandleProps ? 'gap-1 pointer-events-none ml-auto [&_button]:pointer-events-auto' : 'gap-0'}`} onPointerDown={(e) => e.stopPropagation()}>
+          {!fullscreenDragHandleProps && panelView === 'chat' && agentStatus !== '就绪' && timelineSessionMatches && (
+            <button
+              ref={agentTimelineTriggerRef}
+              type="button"
+              aria-label="Agent 状态链路"
+              aria-haspopup="dialog"
+              aria-expanded={agentTimelineOpen}
+              aria-controls={agentTimelineOpen ? agentTimelineDialogId : undefined}
+              title={timeline.length > 0 ? `${agentStatus} · ${timeline[timeline.length - 1].label}` : agentStatus}
+              onClick={() => setAgentTimelineOpen((open) => !open)}
+              className={`flex flex-shrink-0 items-center justify-center gap-1.5 rounded-md text-caption text-gm-text-secondary transition-colors hover:bg-gm-surface-hover hover:text-gm-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gm-primary ${fullscreenDragHandleProps ? 'absolute right-0.5 top-0 h-6 w-4' : 'h-7 w-[68px]'} ${agentTimelineOpen ? 'bg-gm-surface-hover' : ''}`}
+            >
+              <span aria-hidden="true" className={`h-2 w-2 flex-shrink-0 rounded-full ${agentStatus === '异常' ? 'bg-gm-error' : agentStatus === '待确认' ? 'bg-gm-warning' : agentStatus === '已完成' ? 'bg-gm-success' : agentStatus === '已取消' ? 'bg-gm-text-tertiary' : 'bg-gm-primary'}`} />
+              <span className={fullscreenDragHandleProps ? 'sr-only' : undefined}>{agentStatus}</span>
+            </button>
+          )}
+          {panelView === 'chat' && !fullscreenDragHandleProps && agentStatus !== '就绪' && <span aria-hidden="true" className="flex w-4 shrink-0 justify-center"><span className="h-4 w-px bg-gm-border-subtle" /></span>}
+          {!fullscreenDragHandleProps && <div className="flex items-center gap-1">
+          {panelView === 'chat' && messages.length > 0 && (
             <Button
               type="text"
               size="small"
               onClick={() => {
                 historyAutoLoadRef.current = false
                 historyAnchorRef.current = null
+                cancelStream()
                 clearMessages()
               }}
+              className="!h-7 !w-7 !min-w-0 !rounded-md !p-0"
               title="清空对话"
               icon={
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
@@ -1446,21 +1498,37 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
               }
             />
           )}
-          {!fullscreenDragHandleProps && <Button
+          <Button
             type="text"
             size="small"
             onClick={toggleAiPanel}
+            className="!h-7 !w-7 !min-w-0 !rounded-md !p-0"
             title="关闭面板"
             icon={
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
                 <path d="M18 6L6 18M6 6l12 12" />
               </svg>
             }
-          />}
+          />
+          </div>}
         </div>
       </div>
 
-      {panelView === 'chat' && !fullscreenDragHandleProps && <AgentTimeline timeline={timeline} />}
+      {!fullscreenDragHandleProps && panelView === 'chat' && agentStatus !== '就绪' && agentTimelineOpen && timelineSessionMatches && (
+        <div
+          ref={agentTimelineDialogRef}
+          id={agentTimelineDialogId}
+          role="dialog"
+          aria-label="Agent 状态链路"
+          data-agent-timeline=""
+          tabIndex={-1}
+          onPointerDown={(event) => event.stopPropagation()}
+          className={`absolute right-2 z-40 min-h-0 overflow-y-auto rounded-xl border border-gm-border bg-gm-surface-elevated p-3 shadow-md backdrop-blur-md outline-none ${fullscreenDragHandleProps ? 'top-6' : 'top-10'}`}
+          style={{ width: 'min(272px, calc(100% - 16px))', maxHeight: 'calc(100% - 48px)', backgroundColor: 'color-mix(in srgb, var(--gm-surface-elevated) 97%, transparent)' }}
+        >
+          <AgentTimelineDetails timeline={timeline} streaming={streaming} pendingConfirmation={pendingConfirmation} />
+        </div>
+      )}
 
       {(artifactsVisited || panelView === 'artifacts') && (
         <div hidden={panelView !== 'artifacts'} className={panelView === 'artifacts' ? `flex-1 min-h-0 overflow-hidden min-w-0 bg-gm-canvas ${fullscreenDragHandleProps ? 'pt-3' : ''}` : 'hidden'}>
@@ -1469,7 +1537,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
       )}
 
       {/* Chat Content - 聊天保持外层滚动，阅读成果由页面内部接管滚动 */}
-      <div ref={chatContainerRef} hidden={panelView === 'artifacts'} style={{ ...(loadingHistory ? { overflowAnchor: 'none' } : {}), paddingBottom: panelView === 'chat' ? (fullscreenDragHandleProps ? (compactComposerHeight || 128) + REPLY_BOTTOM_GAP_PX : REPLY_BOTTOM_GAP_PX) : undefined }} className={`flex-1 min-h-0 ${panelView === 'artifacts' ? 'hidden' : 'overflow-y-auto'} overflow-x-hidden min-w-0 bg-gm-surface ${panelView === 'chat' ? '' : 'pb-0'}`}>
+      <div ref={chatContainerRef} hidden={panelView === 'artifacts'} style={{ ...(loadingHistory ? { overflowAnchor: 'none' } : {}), paddingBottom: panelView === 'chat' ? (compactComposerHeight || 128) + REPLY_BOTTOM_GAP_PX : undefined }} className={`flex-1 min-h-0 ${panelView === 'artifacts' ? 'hidden' : 'overflow-y-auto'} overflow-x-hidden min-w-0 bg-gm-surface ${panelView === 'chat' ? 'gm-ai-chat-viewport' : ''} ${panelView === 'chat' ? '' : 'pb-0'}`}>
         {panelView === 'artifacts' ? null : panelView === 'reminders' ? (
           READING_REMINDER_FEATURE_AVAILABLE ? (
             <ReadingRemindersPanel
@@ -1493,7 +1561,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
                 onClick={handleLoadHistory}
                 disabled={!databaseEnabled || loadingHistory}
                 title={!databaseEnabled ? '历史会话仅桌面版可用' : undefined}
-                className="mb-4 px-4 py-1.5 rounded-full border border-gm-border text-caption text-gm-text-secondary hover:text-gm-text hover:bg-gm-surface-hover disabled:opacity-50"
+                className="mb-4 px-4 py-1.5 rounded-md border border-gm-border text-caption text-gm-text-secondary hover:text-gm-text hover:bg-gm-surface-hover disabled:opacity-50"
               >
                 {loadingHistory ? '加载中...' : '加载历史记录'}
               </button>
@@ -1505,21 +1573,20 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
             </p>
           </div>
         ) : (
-          <div className="p-3 space-y-4">
+          <div className="gm-ai-message-list">
             {hasMoreHistory && (
               <div className="flex justify-center">
                 <button
                   onClick={handleLoadHistory}
                   disabled={!databaseEnabled || loadingHistory}
                   title={!databaseEnabled ? '历史会话仅桌面版可用' : undefined}
-                  className="px-4 py-1.5 rounded-full border border-gm-border text-caption text-gm-text-secondary hover:text-gm-text hover:bg-gm-surface-hover disabled:opacity-50"
+                  className="px-4 py-1.5 rounded-md border border-gm-border text-caption text-gm-text-secondary hover:text-gm-text hover:bg-gm-surface-hover disabled:opacity-50"
                 >
                   {loadingHistory ? '加载中...' : '加载更早的记录'}
                 </button>
               </div>
             )}
             {visibleMessages.map((msg, i) => {
-              const prevMsg = i > 0 ? visibleMessages[i - 1] : null
               const messageKey = msg.id || `${msg.role}-${msg.sessionId || 'live'}-${msg.timestamp || i}`
               const isPendingSendMessage = sendAnimation?.phase === 'waiting'
                 && msg.role === 'user'
@@ -1531,28 +1598,25 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
                 && sendAnimation?.phase === 'arrived'
               const parentQuestion = msg.parentId ? userQuestionsById.get(msg.parentId) : undefined
               const originalSelections = msg.parentId ? userSelectionsById.get(msg.parentId) : undefined
-              // 历史会话之间的分隔线
-              const showSessionDivider = Boolean(msg.sessionId && msg.sessionId !== prevMsg?.sessionId)
-              // 历史消息 → 当前消息的分隔线
-              const showHistoryBoundary = !msg.sessionId && prevMsg?.sessionId
+              const parentMessage = msg.parentId ? messages.find(message => message.id === msg.parentId) : undefined
               return (
               <div
                 key={messageKey}
+                data-chat-role={msg.role}
                 data-chat-message-id={messageKey}
                 data-chat-streaming={msg.role === 'assistant' && i === visibleMessages.length - 1 && streaming ? 'true' : undefined}
               >
-                {showSessionDivider && (
-                  <SessionDivider title={msg.sessionTitle} timestamp={msg.timestamp} sessionId={msg.sessionId} onDelete={handleDeleteSession} />
-                )}
-                {showHistoryBoundary && (
-                  <SessionDivider title="以上为历史对话" />
-                )}
                 <ChatBubble
                   role={msg.role}
+                  assistantName={assistantName}
                   content={msg.displayContent ?? msg.content}
                   isLast={i === visibleMessages.length - 1}
                   animateAvatar={i === visibleMessages.length - 1 && aiPanelOpen && panelView === 'chat'}
                   streaming={streaming}
+                  retrying={retryingMessageId === msg.id}
+                  onRetry={databaseEnabled && !streaming && i === visibleMessages.length - 1 && msg.id
+                    && canRetrySelectionAnswer(msg, parentMessage) ? () => void retrySelectionAnswer(msg.id!) : undefined}
+                  streamingAnimationEnabled={sendMessageAnimationEnabled}
                   visualId={assistantVisualId}
                   sources={msg.sources}
                   referencedSourceIds={msg.referencedSourceIds}
@@ -1603,7 +1667,7 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
                 {msg.tags && msg.tags.length > 0 && (
                   <div className={`flex flex-wrap gap-1 mt-1 ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                     {msg.tags.map((tag, j) => (
-                      <span key={`${tag.type}-${tag.filePath ?? tag.folderPath ?? tag.title}-${j}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gm-surface-elevated border border-gm-border text-micro text-gm-text-tertiary">
+                      <span key={`${tag.type}-${tag.filePath ?? tag.folderPath ?? tag.title}-${j}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-gm-surface-elevated border border-gm-border text-micro text-gm-text-tertiary">
                         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                           {tag.type === 'file'
                             ? <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" />
@@ -1638,6 +1702,16 @@ export function AiPanel({ fullscreenDragHandleProps, productTourActive = false }
         )}
       </div>
 
+      {panelView === 'chat' && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-0 left-0 right-2 z-10"
+          style={{
+            height: compactComposerHeight || 128,
+            background: 'linear-gradient(to bottom, transparent calc(100% - 36px), var(--gm-surface) calc(100% - 12px))',
+          }}
+        />
+      )}
       {/* Prompt Composer */}
       {panelView === 'chat' && (
         <PromptComposer
@@ -1926,7 +2000,7 @@ function ReadingArtifactsPanel({
             key={option.value}
             type="button"
             onClick={() => onFilterChange(option.value)}
-            className={`px-2.5 py-1 rounded-full text-micro font-bold border transition-colors ${
+            className={`px-2.5 py-1 rounded-md text-micro font-bold border transition-colors ${
               filter === option.value
                 ? 'bg-gm-primary text-white border-gm-primary'
                 : 'bg-gm-surface text-gm-text-secondary border-gm-border hover:bg-gm-surface-hover'
@@ -2069,10 +2143,10 @@ function ReadingArtifactCard({
           <span className="flex-shrink-0 font-bold">来源</span>
           <span className="truncate">{sourceLabel}</span>
           {anchorChanged && (
-            <span className="flex-shrink-0 rounded-full bg-[#f5c31c]/15 text-[#b8860b] px-1.5 py-0.5 font-bold">来源已变化</span>
+            <span className="flex-shrink-0 rounded bg-[#f5c31c]/15 text-[#b8860b] px-1.5 py-0.5 font-bold">来源已变化</span>
           )}
           {anchorMissing && (
-            <span className="flex-shrink-0 rounded-full bg-gm-error/10 text-gm-error px-1.5 py-0.5 font-bold">来源缺失</span>
+            <span className="flex-shrink-0 rounded bg-gm-error/10 text-gm-error px-1.5 py-0.5 font-bold">来源缺失</span>
           )}
         </div>
       )}
@@ -2272,74 +2346,41 @@ function formatArtifactReferenceHeading(reference: Extract<ReadingArtifactRefere
   return reference.heading || ''
 }
 
-function AgentTimeline({ timeline }: { timeline: TimelineItem[] }) {
-  const [collapsed, setCollapsed] = useState(true)
-  if (timeline.length === 0) return null
-
-  const latest = timeline[timeline.length - 1]
-
-  const tone = {
-    index_initializing: 'bg-gm-primary',
-    index_ready: 'bg-gm-success',
-    index_fallback: 'bg-gm-warning',
-    local_search_start: 'bg-gm-primary',
-    local_search_found: 'bg-gm-success',
-    local_search_empty: 'bg-gm-text-tertiary',
-    web_search_start: 'bg-gm-warning',
-    web_search_done: 'bg-gm-success',
-    answer_streaming: 'bg-gm-primary',
-    done: 'bg-gm-success',
-    error: 'bg-gm-error',
-  } satisfies Record<TimelineItem['type'], string>
+function AgentTimelineDetails({ timeline, streaming, pendingConfirmation }: { timeline: TimelineItem[]; streaming: boolean; pendingConfirmation: boolean }) {
+  if (timeline.length === 0) {
+    return <div className="text-caption text-gm-text-tertiary">暂无 Agent 阶段记录</div>
+  }
 
   return (
-    <div className="border-b border-gm-border bg-gm-surface px-4 py-2">
-      <button
-        onClick={() => setCollapsed(!collapsed)}
-        className="w-full flex items-center gap-2 text-micro font-bold text-gm-text-tertiary"
-      >
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={`flex-shrink-0 transition-transform ${collapsed ? '' : 'rotate-90'}`}>
-          <path d="M9 18l6-6-6-6" />
-        </svg>
-        {collapsed ? (
-          <>
-            <span className="flex-shrink-0">Agent 状态链路：</span>
-            <span className="font-bold text-gm-text-secondary truncate">{latest.label}</span>
-            <span className={`ml-auto flex-shrink-0 h-2 w-2 rounded-full ${tone[latest.type]} ${latest.type === 'answer_streaming' ? 'animate-pulse' : ''}`} />
-          </>
-        ) : (
-          <span>Agent 状态链路</span>
-        )}
-      </button>
-      {!collapsed && (
-        <div className="mt-2 space-y-2">
-          {timeline.map((item) => (
-            <div key={item.id} className="grid grid-cols-[10px_minmax(0,1fr)] gap-2 text-micro">
-              <span className={`mt-1.5 h-2 w-2 rounded-full ${tone[item.type]} ${item.type === 'answer_streaming' ? 'animate-pulse' : ''}`} />
-              <div className="min-w-0">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-gm-text-secondary">{item.label}</span>
-                  <span className="text-gm-text-disabled">{new Date(item.timestamp).toLocaleTimeString()}</span>
-                </div>
-                {item.detail && (
-                  <div className="mt-0.5 truncate text-gm-text-tertiary" title={item.detail}>
-                    {item.detail}
-                  </div>
-                )}
-              </div>
+    <ol className="m-0 list-none p-0">
+      {timeline.map((item, index) => {
+        const last = index === timeline.length - 1
+        const state = item.type === 'error' ? '异常' : item.type === 'cancelled' ? '已取消'
+          : last && pendingConfirmation ? '待确认' : last && streaming ? '执行中' : '已完成'
+        return (
+          <li key={item.id} className="relative grid grid-cols-[14px_minmax(0,1fr)] gap-2 pb-3 last:pb-0 text-caption">
+            {index < timeline.length - 1 && <span aria-hidden="true" className="absolute left-[6px] top-4 bottom-0 w-px bg-gm-border" />}
+            <span role="img" aria-label={state} className={`relative mt-0.5 flex h-3.5 w-3.5 items-center justify-center ${state === '异常' ? 'text-gm-error' : state === '已取消' ? 'text-gm-text-tertiary' : state === '待确认' ? 'text-gm-warning' : state === '执行中' ? 'text-gm-primary' : 'text-gm-success'}`}>
+              {state === '异常' ? <CircleAlert size={14} /> : state === '待确认' || state === '已取消' ? <CirclePause size={14} /> : state === '执行中' ? <span className="h-2.5 w-2.5 rounded-full border-2 border-current" /> : <Check size={14} />}
+            </span>
+            <div className="min-w-0">
+              <div className="text-gm-text-secondary [overflow-wrap:anywhere]">{item.label}</div>
+              {item.detail && <div className="mt-1 whitespace-pre-wrap text-micro text-gm-text-tertiary [overflow-wrap:anywhere]">{item.detail}</div>}
             </div>
-          ))}
-        </div>
-      )}
-    </div>
+          </li>
+        )
+      })}
+    </ol>
   )
 }
 
 export const ChatBubble = memo(function ChatBubble({
   role,
+  assistantName = 'Momo',
   content,
   isLast,
   streaming,
+  streamingAnimationEnabled = true,
   animateAvatar = true,
   visualId,
   sources,
@@ -2350,14 +2391,18 @@ export const ChatBubble = memo(function ChatBubble({
   onOpenSource,
   onSaveAsMarkdown,
   onSaveAsArtifact,
+  onRetry,
+  retrying = false,
   suppressEntranceAnimation,
   hideForSendAnimation,
   sendRevealAnimation,
 }: {
   role: 'system' | 'user' | 'assistant'
+  assistantName?: string
   content: string
   isLast: boolean
   streaming: boolean
+  streamingAnimationEnabled?: boolean
   animateAvatar?: boolean
   visualId?: string | null
   sources?: ChatMessageSource[]
@@ -2368,6 +2413,8 @@ export const ChatBubble = memo(function ChatBubble({
   onOpenSource?: (source: LocalChatMessageSource) => void
   onSaveAsMarkdown?: () => void
   onSaveAsArtifact?: (type: ReadingArtifactType) => void
+  onRetry?: () => void
+  retrying?: boolean
   suppressEntranceAnimation?: boolean
   hideForSendAnimation?: boolean
   sendRevealAnimation?: boolean
@@ -2384,9 +2431,7 @@ export const ChatBubble = memo(function ChatBubble({
   const bubbleRef = useRef<HTMLDivElement>(null)
   const saveMenuRef = useRef<HTMLDivElement>(null)
   const saveMenuId = useId()
-  const saveControlsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [saveMenuOpen, setSaveMenuOpen] = useState(false)
-  const [saveControlsVisible, setSaveControlsVisible] = useState(false)
   // AI 解读需绑定本地文档来源范围。
   const hasLocalSource = Boolean(sources?.some((s) => s.kind !== 'web' && s.kind !== 'memory'))
 
@@ -2403,31 +2448,8 @@ export const ChatBubble = memo(function ChatBubble({
     }
   }, [])
 
-  const clearSaveControlsHideTimer = useCallback(() => {
-    if (saveControlsHideTimerRef.current === null) return
-    clearTimeout(saveControlsHideTimerRef.current)
-    saveControlsHideTimerRef.current = null
-  }, [])
-
-  const showSaveControls = useCallback(() => {
-    clearSaveControlsHideTimer()
-    setSaveControlsVisible(true)
-  }, [clearSaveControlsHideTimer])
-
-  const scheduleSaveControlsHide = useCallback(() => {
-    clearSaveControlsHideTimer()
-    saveControlsHideTimerRef.current = setTimeout(() => {
-      saveControlsHideTimerRef.current = null
-      if (saveMenuOpen || saveMenuRef.current?.contains(document.activeElement)) return
-      setSaveControlsVisible(false)
-    }, SAVE_CONTROLS_HIDE_DELAY_MS)
-  }, [clearSaveControlsHideTimer, saveMenuOpen])
-
-  useEffect(() => clearSaveControlsHideTimer, [clearSaveControlsHideTimer])
-
   const runSaveAction = (action: () => void) => {
     setSaveMenuOpen(false)
-    setSaveControlsVisible(false)
     action()
   }
 
@@ -2439,32 +2461,31 @@ export const ChatBubble = memo(function ChatBubble({
       style={hideForSendAnimation || sendRevealAnimation ? {
         opacity: hideForSendAnimation ? 0 : 1,
       } : undefined}
-      onPointerEnter={canSave ? showSaveControls : undefined}
-      onPointerLeave={canSave ? scheduleSaveControlsHide : undefined}
-      onFocusCapture={canSave ? showSaveControls : undefined}
-      onBlurCapture={canSave ? (event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) scheduleSaveControlsHide()
-      } : undefined}
+
     >
-      {!isUser && (
-        <AiAvatar size="message" animated={isLatestAssistant && animateAvatar} streaming={isAssistantStreaming} visualId={visualId} />
-      )}
-      <div className="group relative min-w-0 w-fit max-w-[80%]">
+      <div className={`group relative min-w-0 ${isUser ? 'w-fit max-w-[80%]' : 'w-full'}`}>
+        {!isUser && (
+          <div className="mb-3 flex min-w-0 items-center gap-1.5">
+            <AiAvatar size="message" animated={isLatestAssistant && animateAvatar} streaming={isAssistantStreaming} visualId={visualId} />
+            <span className="min-w-0 truncate text-[16px] leading-normal font-semibold text-gm-text" title={assistantName}>{assistantName}</span>
+          </div>
+        )}
         <div
           ref={bubbleRef}
           data-send-animation-bubble={isUser ? 'true' : undefined}
           tabIndex={-1}
           onKeyDown={handleKeyDown}
-          className={`select-text max-w-full min-w-0 rounded-2xl px-4 py-2.5 text-body focus:outline-none ${
+          className={`select-text max-w-full min-w-0 text-body focus:outline-none ${
             isUser
-              ? 'rounded-br-md'
-              : 'bg-gm-surface-elevated text-gm-text border border-gm-border rounded-bl-md'
-          } ${isAssistantStreaming ? 'gm-streaming-bubble' : ''}`}
+              ? 'rounded-xl px-4 py-2.5'
+              : 'gm-ai-reply-body relative px-0 py-0 text-gm-text'
+          }`}
           style={{
             fontSize: 'var(--gm-ai-chat-font-size)',
             ...(isUser ? { backgroundColor: 'var(--gm-user-bubble-bg)', color: 'var(--gm-user-bubble-text)' } : {}),
           }}
         >
+          <div className={`transition-[filter,opacity] duration-200 ease-out motion-reduce:transition-none ${retrying ? 'blur-[2px] opacity-50' : 'blur-0 opacity-100'}`}>
           <StreamingBubbleContent active={isAssistantStreaming}>
           {isEmpty ? (
             <div className="gm-typing-loader" aria-label="正在生成">
@@ -2472,40 +2493,43 @@ export const ChatBubble = memo(function ChatBubble({
               <span style={{ animationDelay: '140ms' }} />
               <span style={{ animationDelay: '280ms' }} />
             </div>
-          ) : isUser || (isLast && streaming) ? (
-            <div className={`whitespace-pre-wrap overflow-wrap-anywhere ${isAssistantStreaming ? 'gm-streaming-text' : ''}`} style={{ wordBreak: 'normal' }}>
-              {isAssistantStreaming ? <SmoothStreamingText content={content} /> : <span>{content}</span>}
+          ) : isUser || (isLast && streaming && !retrying) ? (
+            <div className="whitespace-pre-wrap overflow-wrap-anywhere" style={{ wordBreak: 'normal' }}>
+              {isAssistantStreaming && streamingAnimationEnabled ? <SmoothStreamingText content={content} /> : <span>{content}</span>}
               {isAssistantStreaming && <span className="gm-streaming-caret" aria-hidden="true" />}
             </div>
           ) : (
             <AssistantMarkdown content={content} />
           )}
-          {!isUser && messageSources.length > 0 && (
-            <MessageSources
-              sources={messageSources}
-              onOpenSource={onOpenSource}
-            />
-          )}
           {!isUser && artifactReferences?.length && onOpenArtifact && (
             <ReadingArtifactMessageCards references={artifactReferences} onOpen={onOpenArtifact} />
           )}
           </StreamingBubbleContent>
+          </div>
+          <div className={`pointer-events-none absolute inset-0 flex items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none ${retrying ? 'opacity-100' : 'opacity-0'}`}
+            aria-hidden={!retrying}>
+            {retrying && <div role="status" className="flex items-center gap-2 rounded-md border border-gm-border bg-gm-surface-elevated px-3 py-2 text-caption text-gm-text-secondary shadow-sm">
+              <span aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin rounded-full border-[1.5px] border-gm-border border-t-gm-primary motion-reduce:animate-none" style={{ animationDuration: '1.4s' }} />
+              <span>读取上下文重新回答中</span>
+            </div>}
+          </div>
         </div>
-        {canSave && (
+        {!isUser && (messageSources.length > 0 || canSave || onRetry) && (
+          <MessageSources sources={messageSources} onOpenSource={onOpenSource} action={(canSave || onRetry) ? (
+          <div className="flex items-center">
+          {onRetry && <button type="button" onClick={onRetry} title="读取邻文后重答" aria-label="读取邻文后重答"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-gm-text-secondary opacity-0 pointer-events-none transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto hover:bg-gm-surface-hover focus-visible:opacity-100 focus-visible:pointer-events-auto focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gm-primary">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M20 11a8 8 0 1 1-2.3-5.7L20 8" /><path d="M20 3v5h-5" /></svg>
+          </button>}
+          {canSave && (
           <div
             ref={saveMenuRef}
-            className={`absolute bottom-0 left-full z-20 pl-1 transition-opacity ${
-              saveMenuOpen || saveControlsVisible
-                ? 'pointer-events-auto opacity-100'
-                : 'pointer-events-none opacity-0'
-            }`}
+            className={`relative transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto ${saveMenuOpen ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
           >
-            <Button
-              type="default"
-              size="small"
+            <button
+              type="button"
               data-product-tour="ai-save"
               onClick={() => {
-                showSaveControls()
                 setSaveMenuOpen((open) => !open)
               }}
               title="保存回复"
@@ -2513,16 +2537,16 @@ export const ChatBubble = memo(function ChatBubble({
               aria-expanded={saveMenuOpen}
               aria-haspopup="menu"
               aria-controls={saveMenuOpen ? saveMenuId : undefined}
-              className="!h-6 !w-6 !min-w-0 !rounded-full !p-0"
+              className={`flex h-7 w-7 items-center justify-center rounded-md text-gm-text-secondary hover:bg-gm-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gm-primary ${saveMenuOpen ? 'bg-gm-surface-hover' : ''}`}
             >
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
                 <path d="M7 10l5 5 5-5" />
                 <path d="M12 15V3" />
               </svg>
-            </Button>
+            </button>
             {saveMenuOpen && (
-              <ContextMenu id={saveMenuId} aria-label="保存回复格式" anchor={saveMenuRef.current?.querySelector('button')} placement="top-end" minWidth={144} onClose={() => { setSaveMenuOpen(false); setSaveControlsVisible(false) }}>
+              <ContextMenu id={saveMenuId} aria-label="保存回复格式" anchor={saveMenuRef.current?.querySelector('button')} placement="top-end" minWidth={144} onClose={() => setSaveMenuOpen(false)}>
                 {onSaveAsMarkdown && (
                   <ContextMenuItem onClick={() => runSaveAction(onSaveAsMarkdown)}>Markdown</ContextMenuItem>
                 )}
@@ -2539,6 +2563,9 @@ export const ChatBubble = memo(function ChatBubble({
               </ContextMenu>
             )}
           </div>
+          )}
+          </div>
+          ) : null} />
         )}
       </div>
     </div>
@@ -2622,7 +2649,7 @@ function AiAvatar({
 
   const className = size === 'empty'
     ? 'gm-ai-empty-icon-shell w-16 h-16 rounded-2xl flex items-center justify-center mb-4'
-    : 'gm-ai-avatar w-9 h-9 rounded-xl flex items-center justify-center mr-2 flex-shrink-0 mt-1'
+    : 'gm-ai-avatar w-9 h-9 rounded-xl flex items-center justify-center mr-2 flex-shrink-0'
 
   // 历史消息头像固定 idle 静态展示，最新回复使用 idle 动画，当前流式消息跟随实时状态。
   const forceIdle = size === 'message' && !streaming
@@ -2654,32 +2681,36 @@ function AiAvatar({
 function MessageSources({
   sources,
   onOpenSource,
+  action,
 }: {
   sources: ChatMessageSource[]
   onOpenSource?: (source: LocalChatMessageSource) => void
+  action?: React.ReactNode
 }) {
   const [expanded, setExpanded] = useState(false)
 
   return (
-    <div className="mt-3 border-t border-gm-border-subtle pt-2">
-      <button
+    <div className="gm-ai-message-actions">
+      <div className="flex items-center justify-between gap-2">
+      {sources.length > 0 ? <button
         type="button"
         aria-expanded={expanded}
         onClick={() => setExpanded((value) => !value)}
-        className="flex w-full items-center gap-1.5 text-left text-micro font-bold text-gm-text-tertiary hover:text-gm-primary"
+        className={`flex items-center gap-1.5 rounded-md px-1 py-1 text-left text-caption text-gm-text-secondary hover:bg-gm-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gm-primary ${expanded ? 'bg-gm-surface-hover' : ''}`}
       >
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={`flex-shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}>
-          <path d="M9 18l6-6-6-6" />
-        </svg>
-        <span>来源 · {sources.length}</span>
-      </button>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 7v14M3 18V5a2 2 0 0 1 2-2h2a5 5 0 0 1 5 4 5 5 0 0 1 5-4h2a2 2 0 0 1 2 2v13h-4a5 5 0 0 0-5 3 5 5 0 0 0-5-3z" /></svg>
+        <span>{sources.length} 个来源</span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className={`transition-transform ${expanded ? 'rotate-180' : ''}`} aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+      </button> : <span />}
+      {action}
+      </div>
       {expanded && (
         <div className="mt-2 space-y-1">
           {sources.map((source, index) => (
             source.kind === 'memory' ? (
-              <div key={`memory-${source.memoryId}-${index}`} className="rounded-lg px-2 py-1 text-micro leading-relaxed text-gm-text-secondary">
-                <span className="mr-1 rounded border border-gm-border px-1 text-[10px] font-bold text-gm-text-tertiary">记忆</span>
-                <span className="whitespace-pre-wrap break-words">{source.content}</span>
+              <div key={`memory-${source.memoryId}-${index}`} title={source.content} className="flex min-w-0 items-start gap-2 rounded-md px-2 py-1 text-micro leading-relaxed text-gm-text-secondary">
+                <Brain size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                <span className="min-w-0"><span className="block font-bold">记忆</span><span className="block truncate text-gm-text-tertiary">{source.content}</span></span>
               </div>
             ) : source.kind === 'web' ? (
               <a
@@ -2687,15 +2718,11 @@ function MessageSources({
                 href={source.url}
                 target="_blank"
                 rel="noreferrer"
-                className="block w-full rounded-lg px-2 py-1 text-left text-micro leading-relaxed text-gm-text-secondary hover:bg-gm-surface hover:text-gm-primary"
-                title={source.url}
+                className="flex w-full min-w-0 items-start gap-2 rounded-md px-2 py-1 text-left text-micro leading-relaxed text-gm-text-secondary hover:bg-gm-surface hover:text-gm-primary"
+                title={[source.title, source.siteName, source.publishedAt, source.url].filter(Boolean).join(' / ')}
               >
-                <span className="mr-1 rounded border border-gm-border px-1 text-[10px] font-bold text-gm-text-tertiary">Web</span>
-                <span className="font-bold">{source.title}</span>
-                {(source.siteName || source.publishedAt) && (
-                  <span> / {[source.siteName, source.publishedAt].filter(Boolean).join(' / ')}</span>
-                )}
-                <span className="mt-0.5 block truncate text-gm-text-tertiary">{source.url}</span>
+                <Globe size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                <span className="min-w-0"><span className="block truncate font-bold">{source.title}</span><span className="block truncate text-gm-text-tertiary">{[source.siteName, source.publishedAt].filter(Boolean).join(' · ') || source.url}</span></span>
               </a>
             ) : (
               <button
@@ -2703,16 +2730,14 @@ function MessageSources({
                 type="button"
                 disabled={!onOpenSource}
                 onClick={() => onOpenSource?.(source)}
-                className="block w-full rounded-lg px-2 py-1 text-left text-micro leading-relaxed text-gm-text-secondary hover:bg-gm-surface hover:text-gm-primary"
-                title={`Open ${source.filePath}:${source.startLine}-${source.endLine}`}
+                className="flex w-full min-w-0 items-start gap-2 rounded-md px-2 py-1 text-left text-micro leading-relaxed text-gm-text-secondary hover:bg-gm-surface hover:text-gm-primary"
+                title={[source.fileName, formatSourceHeading(source), `${source.filePath}:${source.startLine}-${source.endLine}`].filter(Boolean).join(' / ')}
               >
-                <span className="mr-1 rounded border border-gm-border px-1 text-[10px] font-bold text-gm-text-tertiary">Local</span>
-                <span className="font-bold">{source.fileName}</span>
-                {formatSourceHeading(source) && (
-                  <span> / {formatSourceHeading(source)}</span>
-                )}
-                <span> / L{source.startLine}-{source.endLine}</span>
-                <span className="mt-0.5 block truncate text-gm-text-tertiary">{source.filePath}</span>
+                <FileText size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                <span className="min-w-0"><span className="block truncate font-bold">{source.fileName}</span>
+                <span className="block truncate text-gm-text-tertiary">
+                  {[source.titlePath?.[source.titlePath.length - 1] || source.heading, source.startLine === source.endLine ? `L${source.startLine}` : `L${source.startLine}-${source.endLine}`].filter(Boolean).join(' · ')}
+                </span></span>
               </button>
             )
           ))}
@@ -2737,7 +2762,7 @@ const ASSISTANT_MARKDOWN_COMPONENTS: Components = {
     const isBlock = className?.includes('language-')
     if (isBlock) {
       return (
-        <div className="my-2 rounded-xl bg-gm-canvas border border-gm-border overflow-hidden max-w-full">
+        <div className="gm-ai-markdown-block my-2 rounded-lg bg-gm-canvas border border-gm-border overflow-hidden max-w-full">
           {className && (
             <div className="px-3 py-1 border-b border-gm-border text-micro text-gm-text-secondary font-mono">
               {className.replace('language-', '')}
@@ -2770,7 +2795,7 @@ const ASSISTANT_MARKDOWN_COMPONENTS: Components = {
   ),
   hr: () => <hr className="my-3 border-gm-border" />,
   table: ({ children }) => (
-    <div className="my-2 overflow-x-auto rounded-lg border border-gm-border">
+    <div className="gm-ai-markdown-block my-2 overflow-x-auto rounded-lg border border-gm-border">
       <table className="w-full border-collapse">{children}</table>
     </div>
   ),
@@ -2937,43 +2962,6 @@ function PendingEditCard({ edit, actionable }: { edit: PendingEdit; actionable: 
           </div>
         )}
       </div>
-    </div>
-  )
-}
-
-function SessionDivider({
-  title,
-  timestamp,
-  sessionId,
-  onDelete,
-}: {
-  title?: string
-  timestamp?: number
-  sessionId?: string
-  onDelete?: (sessionId: string) => void
-}) {
-  const timeStr = timestamp
-    ? new Date(timestamp).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-    : ''
-  return (
-    <div className="flex items-center gap-3 py-2">
-      <div className="flex-1 h-px bg-gm-border-subtle" />
-      <div className="flex items-center gap-2 whitespace-nowrap">
-        <span className="text-micro text-gm-text-disabled">
-          {title || '历史对话'}{timeStr ? ` · ${timeStr}` : ''}
-        </span>
-        {sessionId && onDelete && (
-          <button
-            type="button"
-            onClick={() => onDelete(sessionId)}
-            className="rounded-full border border-gm-border px-2 py-0.5 text-micro text-gm-text-tertiary hover:border-gm-error/40 hover:text-gm-error"
-            title="删除这组历史会话"
-          >
-            删除
-          </button>
-        )}
-      </div>
-      <div className="flex-1 h-px bg-gm-border-subtle" />
     </div>
   )
 }

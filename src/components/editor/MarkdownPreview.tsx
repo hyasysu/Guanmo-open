@@ -1,4 +1,5 @@
 import ReactMarkdown, { type Components, type Options } from 'react-markdown'
+import type { Root } from 'mdast'
 import 'katex/dist/katex.min.css'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
@@ -347,6 +348,7 @@ interface StableMarkdownContentProps {
   renderFootnoteSection?: boolean
   footnoteRenderContext?: FootnoteRenderContext
   readingMarkRanges?: Array<{ id: string; from: number; to: number }>
+  codeLanguages?: ReadonlyMap<number, string>
 }
 
 const StableMarkdownContent = memo(function StableMarkdownContent({
@@ -357,14 +359,30 @@ const StableMarkdownContent = memo(function StableMarkdownContent({
   baseLine,
   renderFootnoteSection = true,
   footnoteRenderContext,
+  codeLanguages,
 }: StableMarkdownContentProps) {
+  const remarkPlugins = useMemo<Options['remarkPlugins']>(() => [
+    ...MARKDOWN_REMARK_PLUGINS,
+    () => (tree: Root) => {
+      tree.children = tree.children.filter((node, index, children) => {
+        if (node.type !== 'paragraph') return true
+        const next = children[index + 1]
+        return !(next?.type === 'code' && next.position && codeLanguages?.has(baseLine + next.position.start.line))
+      })
+      for (const node of tree.children) {
+        if (node.type !== 'code' || node.lang || !node.position) continue
+        const language = codeLanguages?.get(baseLine + node.position.start.line)
+        if (language) node.lang = language
+      }
+    },
+  ], [baseLine, codeLanguages])
   return (
     <BlockLineBaseContext.Provider value={baseLine}>
       <FootnoteSectionContext.Provider value={renderFootnoteSection}>
         <FootnoteRenderContextProvider.Provider value={footnoteRenderContext ?? null}>
           <ReactMarkdown
             skipHtml={skipHtml}
-            remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+            remarkPlugins={remarkPlugins}
             rehypePlugins={rehypePlugins}
             components={components}
           >
@@ -483,6 +501,16 @@ export const MarkdownPreview = memo(forwardRef(function MarkdownPreview({
   }
   const initialScrollTarget = initialScrollTargetRef.current.top
   const normalizedContent = model.normalizedContent
+  const codeLanguages = useMemo(() => {
+    const languages = new Map<number, string>()
+    for (const block of model.blocks) {
+      if (block.type !== 'code' || !block.codeMeta?.lang) continue
+      if (/^[^\r\n]+\r?\n\r?\n(?: {0,3})(?:`{3,}|~{3,})[ \t]*(?:\r?\n|$)/.test(block.rawSource)) {
+        languages.set(block.startLine + 2, block.codeMeta.lang)
+      }
+    }
+    return languages
+  }, [model])
   const referenceDefinitionSource = useMemo(
     () => model.definitions.map((definition) => definition.rawSource).join('\n'),
     [model.definitions],
@@ -759,10 +787,11 @@ export const MarkdownPreview = memo(forwardRef(function MarkdownPreview({
           patch.replacementStart, patch.replacementEnd, patch.replacementLength)
         : undefined
       const mappedSourceBlock = typeof mappedSourceOffset === 'number' ? findBlockIndexByOffset(model, mappedSourceOffset) : -1
+      const orderedMapping = [...mapping.entries()].sort(([a], [b]) => a - b)
       const anchorNewIndex = anchor
         ? (!inlinePatch && mappedSourceBlock >= 0 ? mappedSourceBlock : mapping.get(anchor.blockIndex))
-          ?? [...mapping.entries()].find(([oldIndex]) => oldIndex > anchor.blockIndex)?.[1]
-          ?? [...mapping.entries()].reverse().find(([oldIndex]) => oldIndex < anchor.blockIndex)?.[1]
+          ?? orderedMapping.find(([oldIndex]) => oldIndex > anchor.blockIndex)?.[1]
+          ?? orderedMapping.reverse().find(([oldIndex]) => oldIndex < anchor.blockIndex)?.[1]
         : undefined
       const anchorBlock = typeof anchorNewIndex === 'number' ? model.blocks[anchorNewIndex] : undefined
       const anchorContainer = scrollContainerRef.current
@@ -2964,8 +2993,8 @@ export const MarkdownPreview = memo(forwardRef(function MarkdownPreview({
           ul: ({ children }) => (
             <ul className="my-3 pl-6 list-disc">{children}</ul>
           ),
-          ol: ({ children }) => (
-            <ol className="my-3 pl-6 list-decimal">{children}</ol>
+          ol: ({ children, start }) => (
+            <ol start={start} className="my-3 pl-6 list-decimal">{children}</ol>
           ),
           li: ({ children, node, ...liProps }) => {
             // eslint-disable-next-line react-hooks/rules-of-hooks
@@ -3091,6 +3120,7 @@ export const MarkdownPreview = memo(forwardRef(function MarkdownPreview({
           <StableMarkdownContent
             baseLine={0}
             markdown={normalizedContent}
+            codeLanguages={codeLanguages}
             footnoteRenderContext={wholeDocumentFootnoteRenderContext}
             readingMarkRanges={readingMarkHitRanges}
           skipHtml={skipHtml || (hasEmbeddedHtml && !htmlRehypePlugins)}
@@ -3126,6 +3156,7 @@ export const MarkdownPreview = memo(forwardRef(function MarkdownPreview({
                 renderFootnoteSection={false}
                 footnoteRenderContext={blockReferences.length ? { idPrefix: footnoteIdPrefix, referencesByOffset, sectionReferences: false } : undefined}
                 markdown={markdown}
+                codeLanguages={codeLanguages}
                 skipHtml={skipHtml || (hasEmbeddedHtml && !htmlRehypePlugins)}
                 rehypePlugins={rehypePlugins}
                 components={components}
@@ -3292,7 +3323,14 @@ function ImageZoom({ image, onClose, reducedMotion }: {
     setScale(next)
     const transition = reducedMotion ? { duration: 0 } : { type: 'spring' as const, stiffness: 300, damping: 32 }
     const rect = imageRef.current?.getBoundingClientRect()
-    if (point && rect) {
+    // A pointer over the rendered image is the only place that expresses "zoom around
+    // this pixel". Compensating around a backdrop point (or the toolbar / close button,
+    // which are overlay children too) drags the image off-center, so those wheel events
+    // use the same center-based path as the zoom buttons below.
+    const anchored = Boolean(point && rect
+      && point.x >= rect.left && point.x <= rect.right
+      && point.y >= rect.top && point.y <= rect.bottom)
+    if (anchored && point && rect) {
       const ratio = next / imageScale.get()
       animate(x, x.get() + (point.x - (rect.left + rect.width / 2)) * (1 - ratio), transition)
       animate(y, y.get() + (point.y - (rect.top + rect.height / 2)) * (1 - ratio), transition)
@@ -3531,7 +3569,7 @@ function CodeBlock({
   )
 
   return (
-    <div className="group gm-code-block relative my-4 rounded-xl border border-gm-border overflow-hidden" data-md-line={startLine} data-md-end-line={endLine}>
+    <div className="group gm-code-block relative my-4 rounded-lg border border-gm-border overflow-hidden" data-md-line={startLine} data-md-end-line={endLine}>
       {language ? (
         <div className="flex items-center justify-between border-b border-gm-border px-4 py-1.5 text-micro text-gm-text-secondary font-mono">
           <span>{language}</span>

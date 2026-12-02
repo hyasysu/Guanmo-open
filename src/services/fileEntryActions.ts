@@ -1,8 +1,7 @@
 import { useEditorStore, type Tab } from '@/stores/editorStore'
-import { scheduleMarkdownDocumentIndex } from '@/services/rag/indexer'
 import { fileExistsEntry, renameFileEntryInFileSystem } from '@/services/fileSystem'
 import { saveDocumentAs, saveDocumentCopy } from '@/services/documentSave'
-import { basenamePath, dirnamePath, isTauri, joinPath } from '@/hooks/useTauri'
+import { basenamePath, dirnamePath, joinPath } from '@/hooks/useTauri'
 import { isSameFilePath } from '@/services/pathIdentity'
 import { describeFileOperationError } from '@/services/fileOperationErrors'
 import { readRememberedFile } from '@/services/persistedFileAccess'
@@ -74,18 +73,4 @@ export async function saveExistingFileAs(path: string): Promise<void> {
   const result = await saveDocumentCopy(content, opened?.id)
   if (!result || result.status !== 'written') return
   state.addTab(result.path, result.path.split(/[/\\]/).pop() || 'untitled.md', result.content)
-}
-
-export async function reloadOpenedTabFromDisk(tab: Tab): Promise<boolean> {
-  if (!tab.filePath || !isTauri()) return false
-
-  const hasUnsavedChanges = tab.modified || tab.content !== tab.savedContent
-  if (hasUnsavedChanges && !window.confirm('当前文件有未保存修改，重新读取将丢失这些修改。是否继续？')) {
-    return false
-  }
-
-  const content = await readRememberedFile(tab.filePath)
-  useEditorStore.getState().reloadTabFromDisk(tab.id, content)
-  scheduleMarkdownDocumentIndex(tab.filePath, tab.title, content)
-  return true
 }

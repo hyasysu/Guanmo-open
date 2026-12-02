@@ -1,6 +1,6 @@
 import { useEditorStore, type Tab } from '@/stores/editorStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { saveFile, selectSaveTarget } from '@/services/fileSystem'
+import { requestFileWritePermission, saveFile, selectSaveTarget } from '@/services/fileSystem'
 import { isTauri } from '@/hooks/useTauri'
 import { getRuntimeCapabilities } from '@/services/runtimeCapabilities'
 import { normalizeFilePath } from '@/services/pathIdentity'
@@ -29,6 +29,7 @@ interface Request {
 interface Queue { running?: Request; pending?: Request; timer?: ReturnType<typeof setTimeout> }
 
 const queues = new Map<string, Queue>()
+const refreshingPaths = new Set<string>()
 const failures = new Map<string, number>()
 const identities = new Map<string, { path: string | null; identity: object }>()
 const selectors = new Map<object, Promise<SaveReceipt | null>>()
@@ -58,6 +59,24 @@ function cancel(request: Request) {
 }
 function delay(): number { return useSettingsStore.getState().editor.autoSaveDelay || 1000 }
 
+export function beginDocumentRefresh(path: string): ((refreshed?: boolean) => void) | undefined {
+  const pathKey = key(path)
+  const queue = queues.get(pathKey)
+  if (refreshingPaths.has(pathKey) || queue?.running || queue?.pending?.source === 'manual') return
+  refreshingPaths.add(pathKey)
+
+  return (refreshed = false) => {
+    refreshingPaths.delete(pathKey)
+    const held = queues.get(pathKey)
+    if (!held?.pending) return
+    if (refreshed) {
+      if (held.timer) clearTimeout(held.timer)
+      cancel(held.pending)
+      queues.delete(pathKey)
+    } else if (!held.timer) void drain(pathKey, held)
+  }
+}
+
 // Tab lifetime/path changes invalidate receipts, but never release an in-flight path lock.
 useEditorStore.subscribe((state) => {
   for (const [id, entry] of identities) {
@@ -81,6 +100,10 @@ function cancelPending() {
 
 function enqueue(request: Omit<Request, 'waiters'>): Promise<SaveReceipt> {
   const pathKey = key(request.path)
+  if (refreshingPaths.has(pathKey) && request.source === 'manual') {
+    toast.warning('文档正在刷新，请稍后保存')
+    return Promise.resolve(receipt({ ...request, waiters: [] }, 'cancelled'))
+  }
   let queue = queues.get(pathKey)
   if (!queue) { queue = {}; queues.set(pathKey, queue) }
   if (request.source === 'manual') failures.delete(pathKey)
@@ -108,6 +131,7 @@ function enqueue(request: Omit<Request, 'waiters'>): Promise<SaveReceipt> {
 }
 
 async function drain(pathKey: string, queue: Queue): Promise<void> {
+  if (refreshingPaths.has(pathKey)) return
   const request = queue.pending
   queue.pending = undefined
   if (!request) { queues.delete(pathKey); return }
@@ -120,12 +144,14 @@ async function drain(pathKey: string, queue: Queue): Promise<void> {
   if (tab && autoEnabled()) request.content = tab.content
   queue.running = request
   let succeeded = false
-  let downloaded = false
+  let skippedWrite = false
   try {
-    const result = await saveFile(request.path, request.content)
-    const status = result === 'downloaded' ? 'downloaded' : 'written'
+    const result = request.source === 'auto' && !isTauri()
+      ? await saveFile(request.path, request.content, () => autoEnabled() && !!current(request.owner))
+      : await saveFile(request.path, request.content)
+    const status = result ?? 'written'
     succeeded = status === 'written'
-    downloaded = status === 'downloaded'
+    skippedWrite = !succeeded
     if (succeeded) {
       failures.delete(pathKey)
       if (current(request.owner)) {
@@ -150,13 +176,13 @@ async function drain(pathKey: string, queue: Queue): Promise<void> {
     queue.running = undefined
   }
   const latest = current(request.owner)
-  if (!downloaded && latest && autoEnabled() && latest.content !== (succeeded ? request.content : latest.savedContent) && (failures.get(pathKey) ?? 0) < 3) {
+  if (!skippedWrite && latest && autoEnabled() && latest.content !== (succeeded ? request.content : latest.savedContent) && (failures.get(pathKey) ?? 0) < 3) {
     const pending = queue.pending as Request | undefined
     if (!pending || pending.owner?.identity === request.owner?.identity) {
       queue.pending = { ...request, bind: false, content: latest.content, source: pending?.source ?? 'auto', waiters: pending?.waiters ?? [] }
     }
   }
-  if (downloaded && queue.pending?.source === 'auto') {
+  if (skippedWrite && queue.pending?.source === 'auto') {
     cancel(queue.pending)
     queue.pending = undefined
   }
@@ -225,6 +251,11 @@ export async function saveActiveDocument(): Promise<void> {
   const id = useEditorStore.getState().activeTabId
   if (!id) return
   try {
+    const activeTab = useEditorStore.getState().tabs.find((tab) => tab.id === id)
+    const permissionRequest = activeTab?.filePath ? requestFileWritePermission(activeTab.filePath) : null
+    if (permissionRequest) {
+      try { await permissionRequest } catch { /* Keep the existing download fallback when access is denied. */ }
+    }
     const result = await saveDocument(id)
     if (result?.status === 'downloaded') toast.success('已触发下载')
     else if (result?.currentSaved) toast.success('已保存')

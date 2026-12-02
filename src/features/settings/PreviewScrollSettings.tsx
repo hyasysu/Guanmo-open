@@ -21,19 +21,18 @@ export function PreviewScrollSettings({ value, onChange }: { value: number; onCh
       <div className="gm-setting-field flex min-h-[42px] items-center justify-between py-1.5">
         <div style={{ width: 260, flexShrink: 0 }}>
           <button type="button" aria-expanded={expanded} aria-controls={contentId} onClick={() => setExpanded((current) => !current)} className="inline-flex items-center gap-1 text-body text-gm-text hover:text-gm-text-secondary">
-            预览滚动手感
+            预览模式滚动手感
             <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true" className={`transition-transform ${expanded ? 'rotate-180' : ''}`}>
               <path d="m6 8 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           </button>
-          <p className="mt-0.5 text-caption text-gm-text-tertiary">单栏预览滚轮缓动，点击展开试用</p>
         </div>
         <SettingSlider label="预览滚动缓动" value={value} min={PREVIEW_SCROLL_DAMPING.min} max={PREVIEW_SCROLL_DAMPING.max} step={PREVIEW_SCROLL_DAMPING.step} onChange={onChange} format={(v) => v === 0 ? '原生滚动' : `${v} 毫秒${v === PREVIEW_SCROLL_DAMPING.default ? '（默认）' : ''}`} className="flex-1" valueClassName="w-28 shrink-0" />
       </div>
       <AnimatePresence initial={false}>
         {expanded && (
           <motion.div id={contentId} initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={reducedMotion ? { duration: 0 } : MORPHING_MOTION_TOKENS.surface} style={{ overflow: 'hidden' }}>
-            <div className="mt-3 overflow-hidden rounded-lg border border-gm-border bg-gm-surface" style={{ height: 240 }}>
+            <div className="mt-3 overflow-hidden rounded-[var(--gm-radius-surface)] border border-gm-border bg-gm-surface" style={{ height: 240 }}>
             <div ref={sampleRef} role="region" aria-label="滚动手感试验区" tabIndex={0} style={{ height: 'calc(100% - 12px)', margin: 6, overflowY: 'auto' }} className="px-3 py-2 text-body leading-relaxed text-gm-text-secondary">
               <p className="mb-3 font-medium text-gm-text">在这里滚动，试试阅读的节奏</p>
               <p className="mb-3">把鼠标移到这段文字上，滚动几次，感受页面开始和停止的速度。</p>

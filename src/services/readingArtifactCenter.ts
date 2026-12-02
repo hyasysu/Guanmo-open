@@ -27,8 +27,6 @@ import { UnsupportedCapabilityError } from '@/services/externalHttp'
 import { normalizeWorkspacePath, type WorkspaceRoot } from '@/services/workspaceIdentity'
 import { workspaceRelativePath } from '@/services/workspaceIdentity'
 
-export { getEffectiveReadingArtifactSource, getReadingArtifactRelinkProjection }
-
 export type ReadingArtifactItemType =
   | 'highlight'
   | 'annotation'

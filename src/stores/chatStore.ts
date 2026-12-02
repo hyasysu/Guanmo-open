@@ -31,6 +31,7 @@ export type TimelineType =
   | 'web_search_done'
   | 'answer_streaming'
   | 'done'
+  | 'cancelled'
   | 'error'
 
 export interface TimelineItem {
@@ -57,6 +58,7 @@ export type PendingEdit = EditConfirmation
 interface ChatState {
   messages: ChatMessage[]
   streaming: boolean
+  retryingMessageId: string | null
   error: string | null
   agentMode: boolean
   agentSteps: AgentStep[]
@@ -74,6 +76,7 @@ interface ChatState {
   addMessage: (msg: ChatMessage) => void
   updateLastAssistantMessage: (content: string) => void
   updateMessageContent: (id: string, content: string, tags?: ChatMessage['tags']) => void
+  updateMessage: (id: string, patch: Partial<ChatMessage>) => void
   updateMessageActionProposal: (id: string | undefined, actionProposal: ActionProposal, error?: string) => void
   updateMessageContextMeta: (id: string, contextMeta: ChatMessageContextMeta) => void
   updateMessageSources: (id: string, sources: ChatMessageSource[]) => void
@@ -82,6 +85,8 @@ interface ChatState {
   removeLastMessage: () => void
   removeMessageById: (id: string) => void
   setStreaming: (v: boolean) => void
+  startSelectionRetry: (id: string) => void
+  finishSelectionRetry: (replacement?: ChatMessage) => void
   setError: (err: string | null) => void
   clearMessages: () => void
   removeSessionMessages: (sessionId: string) => void
@@ -123,12 +128,14 @@ export function encodeChatMessageMetadata(msg: ChatMessage): string | undefined 
   if (msg.artifactReferences?.length) metadata.artifactReferences = msg.artifactReferences
   if (msg.editConfirmation) metadata.editConfirmation = msg.editConfirmation
   if (msg.actionProposal) metadata.actionProposal = msg.actionProposal
+  if (typeof msg.selectionContextAttempted === 'boolean') metadata.selectionContextAttempted = msg.selectionContextAttempted
   return Object.keys(metadata).length > 0 ? JSON.stringify(metadata) : undefined
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
   messages: [],
   streaming: false,
+  retryingMessageId: null,
   error: null,
   agentMode: false,
   agentSteps: [],
@@ -170,6 +177,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   }),
 
+  updateMessage: (id, patch) => set((s) => ({
+    messages: s.messages.map((msg) => msg.id === id ? { ...msg, ...patch } : msg),
+  })),
+
   updateMessageActionProposal: (id, actionProposal, error) => set((s) => {
     if (!id) return s
     return {
@@ -204,6 +215,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
   })),
 
   setStreaming: (v) => set({ streaming: v }),
+  startSelectionRetry: (id) => set({ streaming: true, retryingMessageId: id, error: null, timeline: [] }),
+  finishSelectionRetry: (replacement) => set((state) => ({
+    ...(replacement ? { messages: state.messages.map(message => message.id === replacement.id ? replacement : message) } : {}),
+    retryingMessageId: null, streaming: false,
+  })),
   setError: (err) => set({ error: err }),
 
   clearMessages: () => set({
@@ -507,6 +523,7 @@ function toChatMessage(
   let artifactReferences: ReadingArtifactMessageReference[] | undefined
   let editConfirmation: EditConfirmation | undefined
   let actionProposal: ActionProposal | undefined
+  let selectionContextAttempted: boolean | undefined
 
   if (row.metadata) {
     try {
@@ -519,6 +536,7 @@ function toChatMessage(
       artifactReferences = sanitizeArtifactReferences(meta.artifactReferences)
       editConfirmation = decodeEditConfirmation(meta.editConfirmation)
       actionProposal = decodeActionProposal(meta.actionProposal)
+      selectionContextAttempted = typeof meta.selectionContextAttempted === 'boolean' ? meta.selectionContextAttempted : undefined
     } catch {
       // ignore corrupted metadata
     }
@@ -540,6 +558,7 @@ function toChatMessage(
     artifactReferences,
     editConfirmation,
     actionProposal,
+    selectionContextAttempted,
     sessionId: row.session_id,
     sessionTitle: row.session_title,
   }
@@ -675,6 +694,7 @@ function sanitizeMessageTags(value: unknown): ChatMessage['tags'] {
       endLine: typeof item.endLine === 'number' ? item.endLine : undefined,
       selectionFrom: typeof item.selectionFrom === 'number' ? item.selectionFrom : undefined,
       selectionTo: typeof item.selectionTo === 'number' ? item.selectionTo : undefined,
+      selectionDocumentVersion: typeof item.selectionDocumentVersion === 'string' ? item.selectionDocumentVersion : undefined,
       documentVersion: typeof item.documentVersion === 'string' ? item.documentVersion : undefined,
       documentWorkspace: typeof item.documentWorkspace === 'string' || item.documentWorkspace === null
         ? item.documentWorkspace : undefined,

@@ -73,6 +73,12 @@ function authorize(origin: string) {
 
 function responseBody(url: string, body?: number[]) {
   const decoded = body ? new TextDecoder().decode(Uint8Array.from(body)) : ''
+  if (url.includes('/responses') && decoded.includes('incomplete-responses-fixture')) {
+    if (decoded.includes('"stream":true')) {
+      return 'event: response.incomplete\ndata: {"type":"response.incomplete"}\n\n'
+    }
+    return JSON.stringify({ id: 'resp-incomplete', status: 'incomplete', output_text: 'partial' })
+  }
   if (url.includes('/responses') && decoded.includes('"stream":true')) {
     return [
       `event: response.output_item.added\ndata: ${JSON.stringify({
@@ -434,6 +440,12 @@ assert(responsesStreamed === '流式', 'Responses 流式输出应读取 output_t
 assert(streamedToolCall.name === 'get_weather', 'Responses 流式输出应读取 function_call 名称')
 assert(streamedToolCall.arguments === '{"city":"Beijing"}', 'Responses 流式输出应读取 function_call 参数')
 
+const incompleteRequest = { messages: [{ role: 'user' as const, content: 'incomplete-responses-fixture' }] }
+assert((await responsesProvider.chat(incompleteRequest)).incomplete === true, 'Responses 非流式未完成状态必须传递')
+let incomplete = false
+for await (const chunk of responsesProvider.streamChat(incompleteRequest)) incomplete ||= chunk.incomplete === true
+assert(incomplete, 'Responses 流式未完成状态必须传递')
+
 const localChatProvider = initAiClient({
   ...config,
   provider: 'ollama',
@@ -570,7 +582,7 @@ for (const action of [
 ]) {
   let unsupported = false
   try { await action() } catch (error) { unsupported = (error as Error).name === 'UnsupportedCapabilityError' }
-  assert(unsupported, 'Web 版 AI、搜索和连接测试必须拒绝外部请求')
+  assert(unsupported, '桌面桥接不可用时不得回退到浏览器直连')
 }
 
 console.info('AI HTTP transport checks passed')

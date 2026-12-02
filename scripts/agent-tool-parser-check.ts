@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { shouldUseAgent, validateSelectionContextReadLevel } from '../src/services/agent/executor'
 import { classifySelectionRequest, detectIntentScores, isDocumentRewriteIntent, isFileSummaryIntent, isLocalResearchIntent, shouldIncludeFullDocumentContext } from '../src/services/agent/intentDetector'
 import { buildMessagesForModel, prepareChatHistoryForModel, resolveAiAnswerMode } from '../src/services/aiChatMessages'
-import { setAgentScopeContext } from '../src/services/aiScope'
+import { getAgentScopeContext, setAgentScopeContext } from '../src/services/aiScope'
 import { useEditorStore } from '../src/stores/editorStore'
 import { useChatStore } from '../src/stores/chatStore'
 import { registerBuiltinTools } from '../src/services/agent/tools'
@@ -15,6 +15,7 @@ import { BASE_SYSTEM_PROMPT } from '../src/services/ai/systemPrompts'
 import { chunkMarkdown } from '../src/services/rag/chunker'
 import { buildSemanticDocumentChunks, estimateSemanticTokens } from '../src/services/rag/semanticChunker'
 import { decodeAgentStepEvent } from '../src/services/agent/session'
+import { createExactContentHash } from '../src/services/rag/contentHash'
 
 registerBuiltinTools()
 
@@ -258,7 +259,7 @@ const selectionExplanationMessages = buildMessagesForModel({
 })
 assert.equal(selectionExplanationMessages.some((message) => message.content.includes('Node 为什么不适合 CPU 密集')), true)
 const selectionDirectPrompt = selectionExplanationMessages.find((message) =>
-  message.role === 'system' && message.content.includes('selection 内容是本轮回答的唯一主要对象')
+  message.role === 'user' && message.content.includes('selection 内容是本轮回答的唯一主要对象')
 )
 assert.ok(selectionDirectPrompt)
 assert.match(selectionDirectPrompt.content, /聊天历史只可用于术语消歧、识别大致领域和补充必要背景/)
@@ -293,11 +294,15 @@ for (const query of ['结合上下文润色这段', '根据前后文改写选区
 }
 for (const query of ['为什么这样写', '这个函数为什么报错', '怎么推导', '这里和那个有什么区别', '这段是否正确', '如何改进这段']) {
   const result = detectIntentScores(query, selectionContext)
-  assert.equal(result.candidates.includes('selection_context'), true, query)
-  assert.equal(result.required.includes('selection_context'), true, query)
+  assert.equal(classifySelectionRequest(query, selectionContext), 'fast', query)
+  assert.equal(result.candidates.includes('selection_context'), false, query)
+  assert.equal(result.required.includes('selection_context'), false, query)
   assert.equal(result.candidates.includes('file_write'), false, query)
 }
-for (const query of ['上下文', '查看前后文', '结合上下文解释', '查看附近内容', '查看周围内容']) {
+const bareContextResult = detectIntentScores('上下文', selectionContext)
+assert.equal(bareContextResult.candidates.includes('selection_context'), true)
+assert.equal(bareContextResult.required.includes('selection_context'), false)
+for (const query of ['查看前后文', '结合上下文解释', '查看附近内容', '查看周围内容']) {
   const result = detectIntentScores(query, selectionContext)
   assert.equal(result.candidates[0], 'selection_context', query)
   assert.equal(result.required.includes('selection_context'), true, query)
@@ -641,6 +646,7 @@ setAgentScopeContext({
     preview: 'beta',
     selectionFrom: integrationSelectionFrom,
     selectionTo: integrationSelectionFrom + 'beta'.length,
+    selectionDocumentVersion: await createExactContentHash(integrationContent),
   }],
   editTargets: [{
     id: 'edit-target-1',
@@ -655,8 +661,29 @@ setAgentScopeContext({
 const selectionContextResult = JSON.parse(await readSelectionContext.execute({ targetId: 'edit-target-1' }))
 assert.deepEqual(selectionContextResult.chunks.map((chunk: { role: string }) => chunk.role), ['before', 'current', 'after'])
 assert.equal(selectionContextResult.chunks[1].content, 'alpha beta alpha')
+useChatStore.setState({ messages: [{ editConfirmation: {
+  tabId: 'tab-a', status: 'applied', selectionFrom: integrationSelectionFrom,
+  selectionTo: integrationSelectionFrom + 4, replaceFrom: 0, replaceTo: 6,
+} } as never] })
+const afterOldEdit = JSON.parse(await readSelectionContext.execute({ targetId: 'edit-target-1' }))
+assert.equal(afterOldEdit.chunks.find((chunk: { role: string }) => chunk.role === 'current').content, 'alpha beta alpha')
+useChatStore.setState({ messages: [] })
 assert.deepEqual(Object.keys(selectionContextResult), ['chunks', 'source'])
 assert.equal(selectionContextResult.source.filePath, 'D:/notes/a.md')
+useEditorStore.setState(state => ({ tabs: state.tabs.map(tab => tab.id === 'tab-a'
+  ? { ...tab, content: integrationContent.replace('alpha', 'omega') } : tab) }))
+const staleResult = await readSelectionContext.execute({ targetId: 'edit-target-1' })
+assert.match(staleResult, /文档内容已变化或无法核验/)
+assert.doesNotMatch(staleResult, /omega/)
+useEditorStore.setState(state => ({ tabs: state.tabs.map(tab => tab.id === 'tab-a'
+  ? { ...tab, content: integrationContent } : tab) }))
+const selectionScopeSnapshot = getAgentScopeContext()!
+setAgentScopeContext({ ...selectionScopeSnapshot, contextTags: selectionScopeSnapshot.contextTags.map(tag => ({ ...tag, selectionDocumentVersion: undefined })) })
+assert.match(await readSelectionContext.execute({ targetId: 'edit-target-1' }), /文档内容已变化或无法核验/)
+setAgentScopeContext(selectionScopeSnapshot)
+useEditorStore.setState(state => ({ tabs: state.tabs.map(tab => tab.id === 'tab-a' ? { ...tab, content: 'short' } : tab) }))
+assert.match(await readSelectionContext.execute({ targetId: 'edit-target-1' }), /文档内容已变化或无法核验|选区范围已失效/)
+useEditorStore.setState(state => ({ tabs: state.tabs.map(tab => tab.id === 'tab-a' ? { ...tab, content: integrationContent } : tab) }))
 for (const chunk of selectionContextResult.chunks) {
   assert.deepEqual(Object.keys(chunk), ['role', 'headingPath', 'startLine', 'endLine', 'content'])
 }

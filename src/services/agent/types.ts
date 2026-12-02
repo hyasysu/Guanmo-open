@@ -1,5 +1,6 @@
 import type { ChatMessage, ChatMessageSource, ModelMessage, ReadingArtifactMessageReference, ReadingScope } from '@/services/ai/types'
 import type { SourceReferenceId, SourceReferenceRegistry } from '@/services/ai/sourceReferences'
+import type { AgentScopeContext } from '@/services/aiScope'
 import type { Capability, IntentScore, SelectionRequestKind } from './intentDetector'
 import type { AgentToolName } from './toolSelector'
 
@@ -42,8 +43,10 @@ export type AgentProgressStage =
 export interface ToolExecutionContext {
   signal?: AbortSignal
   onProgress?: (stage: AgentProgressStage) => void
+  onSelectionRead?: (hasTextOutsideSelection: boolean) => void
   /** Host-captured scope for request-local read execution. Undefined retains Agent behavior. */
   workspacePath?: string | null
+  agentScope?: Pick<AgentScopeContext, 'contextTags' | 'editTargets'>
 }
 
 export interface AgentStep {

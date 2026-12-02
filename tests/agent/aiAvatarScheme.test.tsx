@@ -47,10 +47,10 @@ vi.mock('@/stores/readingArtifactsStore', () => ({
 
 describe('AI 头像统一使用小球（AiAvatar）', () => {
   const scrollTo = vi.fn()
-  let previousPanelOpen: boolean
+  let previousAiPanelOpen = false
 
   beforeEach(() => {
-    previousPanelOpen = useAppStore.getState().aiPanelOpen
+    previousAiPanelOpen = useAppStore.getState().aiPanelOpen
     useAppStore.setState({ aiPanelOpen: true })
     scrollTo.mockReset()
     Object.defineProperty(HTMLElement.prototype, 'scrollTo', {
@@ -65,8 +65,8 @@ describe('AI 头像统一使用小球（AiAvatar）', () => {
   })
 
   afterEach(() => {
-    useAppStore.setState({ aiPanelOpen: previousPanelOpen })
     vi.unstubAllGlobals()
+    useAppStore.setState({ aiPanelOpen: previousAiPanelOpen })
     delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo
   })
 

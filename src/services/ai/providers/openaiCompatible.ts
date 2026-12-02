@@ -9,7 +9,7 @@ import type {
 } from '../types'
 import { DEFAULT_AI_CONFIG } from '../types'
 import { AiAuthError, AiNetworkError, AiError } from '../errors'
-import { parseSSEStream } from '../stream'
+import { isIncompleteFinishReason, parseSSEStream } from '../stream'
 import { ExternalHttpError, externalApiFetch, UnsupportedCapabilityError } from '@/services/externalHttp'
 import { chatConnection, embeddingConnection, type ApiConnection } from '@/services/apiConnection'
 import { applyReasoningMode, removeReasoningParams } from '../reasoningAdapter'
@@ -78,6 +78,9 @@ export class OpenAICompatibleProvider implements AiProvider {
   }
 
   protected fetch(operation: 'chat' | 'models' | 'embedding', init: { body?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<Response> {
+    if (import.meta.env?.MODE === 'web' && this.kind === 'chat' && operation === 'chat') {
+      return import('@/web/webAiClient').then(({ requestWebChatResponse }) => requestWebChatResponse(this.config.baseUrl, init))
+    }
     const connection: ApiConnection = this.kind === 'embedding' || operation === 'embedding'
       ? embeddingConnection(this.kind === 'embedding' ? { ...this.config.embedding, baseUrl: this.config.baseUrl } : this.config.embedding)
       : chatConnection(this.config)
@@ -137,6 +140,7 @@ export class OpenAICompatibleProvider implements AiProvider {
               id: data.id,
               content: message.content || '',
               role: 'assistant',
+              ...(isIncompleteFinishReason(data.choices[0].finish_reason) ? { incomplete: true } : {}),
               toolCalls: Array.isArray(message.tool_calls)
                 ? message.tool_calls
                     .filter((call: { function?: { name?: unknown; arguments?: unknown } }) => typeof call.function?.name === 'string')
@@ -169,6 +173,7 @@ export class OpenAICompatibleProvider implements AiProvider {
         id: data.id,
         content: message.content || '',
         role: 'assistant',
+        ...(isIncompleteFinishReason(data.choices[0].finish_reason) ? { incomplete: true } : {}),
         toolCalls: Array.isArray(message.tool_calls)
           ? message.tool_calls
               .filter((call: { function?: { name?: unknown; arguments?: unknown } }) => typeof call.function?.name === 'string')
@@ -221,6 +226,7 @@ export class OpenAICompatibleProvider implements AiProvider {
     }
 
     const abort = this.createAbortContext(request.signal)
+    const strictSseErrors = import.meta.env?.MODE === 'web' && this.kind === 'chat'
 
     try {
       const res = await this.fetch('chat', {
@@ -242,7 +248,7 @@ export class OpenAICompatibleProvider implements AiProvider {
           })
           if (retryRes.ok) {
             abort.refreshTimeout()
-            for await (const chunk of parseSSEStream(retryRes)) {
+            for await (const chunk of parseSSEStream(retryRes, { strictErrors: strictSseErrors })) {
               abort.refreshTimeout()
               yield chunk
             }
@@ -253,7 +259,7 @@ export class OpenAICompatibleProvider implements AiProvider {
       }
 
       abort.refreshTimeout()
-      for await (const chunk of parseSSEStream(res)) {
+      for await (const chunk of parseSSEStream(res, { strictErrors: strictSseErrors })) {
         abort.refreshTimeout()
         yield chunk
       }

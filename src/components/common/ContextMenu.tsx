@@ -1,7 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type MutableRefObject, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
+import { ChevronRight } from 'lucide-react'
 
 const MENU_OPTION_FEEDBACK_CLASS = 'gm-menu-option'
+type SubmenuScope = { menuRef: RefObject<HTMLDivElement>; submenuRef: RefObject<HTMLDivElement>; closeSubmenuRef: MutableRefObject<((restoreFocus?: boolean) => void) | null> }
+const MenuScope = createContext<SubmenuScope | null>(null)
 
 export interface ContextMenuPosition {
   x: number
@@ -20,6 +23,8 @@ interface ContextMenuProps extends Omit<HTMLAttributes<HTMLDivElement>, 'role' |
 
 export function ContextMenu({ position, anchor, placement = 'bottom-start', onClose, children, minWidth = 160, maxWidth, role = 'menu', className = '', ...props }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
+  const submenuRef = useRef<HTMLDivElement>(null)
+  const closeSubmenuRef = useRef<((restoreFocus?: boolean) => void) | null>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
   const originRef = useRef(anchor ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null))
@@ -60,23 +65,36 @@ export function ContextMenu({ position, anchor, placement = 'bottom-start', onCl
   useEffect(() => {
     const menu = menuRef.current
     const outside = (event: Event) => {
-      if (event.target instanceof Node && (menu?.contains(event.target) || anchor?.contains(event.target))) return
+      if (event.target instanceof Node && (menu?.contains(event.target) || submenuRef.current?.contains(event.target) || anchor?.contains(event.target))) return
       restoreFocusRef.current = false
       closeRef.current()
     }
     const scroll = (event: Event) => {
-      if (!(event.target instanceof Node) || !menu?.contains(event.target)) closeRef.current()
+      if (event.target instanceof Node && submenuRef.current?.contains(event.target)) return
+      if (event.target instanceof Node && menu?.contains(event.target)) {
+        closeSubmenuRef.current?.()
+        return
+      }
+      closeRef.current()
     }
     const resize = () => closeRef.current()
     const key = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopImmediatePropagation()
-        closeRef.current()
+        if (closeSubmenuRef.current) closeSubmenuRef.current(true)
+        else closeRef.current()
         return
       }
       const target = event.target instanceof HTMLElement ? event.target : null
-      if (!target || !menu?.contains(target) || role === 'dialog') return
+      const inSubmenu = !!target && !!submenuRef.current?.contains(target)
+      if (!target || (!menu?.contains(target) && !inSubmenu) || role === 'dialog') return
+      if (inSubmenu && event.key === 'ArrowLeft') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        closeSubmenuRef.current?.(true)
+        return
+      }
       if (event.key === 'Tab') {
         originRef.current?.focus({ preventScroll: true })
         closeRef.current()
@@ -84,7 +102,7 @@ export function ContextMenu({ position, anchor, placement = 'bottom-start', onCl
       }
       if (target.closest('input, textarea, select, [contenteditable="true"], [role="slider"], [role="spinbutton"]')) return
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[data-menu-item]:not(:disabled)'))
+      const items = Array.from((inSubmenu ? submenuRef.current : menu)?.querySelectorAll<HTMLButtonElement>('[data-menu-item]:not(:disabled)') ?? [])
       if (!items.length) return
       event.preventDefault()
       event.stopImmediatePropagation()
@@ -125,15 +143,61 @@ export function ContextMenu({ position, anchor, placement = 'bottom-start', onCl
       role={role}
       tabIndex={-1}
       data-context-menu="true"
-      className={`gm-menu-surface fixed z-[1100] max-h-[70vh] overflow-y-auto rounded-xl border border-gm-border bg-gm-surface shadow-lg animate-context-menu-in ${role === 'dialog' ? 'p-2' : 'py-1.5'} ${className}`}
+      className={`gm-menu-surface fixed z-[1100] max-h-[70vh] overflow-y-auto rounded-[var(--gm-radius-floating)] border bg-gm-surface-elevated animate-context-menu-in ${role === 'dialog' ? 'p-2' : 'py-1.5'} ${className}`}
       style={{ left: adjusted.x, top: adjusted.y, minWidth: Math.min(minWidth, window.innerWidth - 16), maxWidth: Math.min(maxWidth ?? window.innerWidth - 16, window.innerWidth - 16) }}
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
-      {children}
+      <MenuScope.Provider value={{ menuRef, submenuRef, closeSubmenuRef }}>{children}</MenuScope.Provider>
     </div>,
     document.body,
   )
+}
+
+export function ContextMenuSubmenu({ label, children }: { label: string; children: ReactNode }) {
+  const scope = useContext(MenuScope)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [open, setOpen] = useState(false)
+  const [keyboardOpen, setKeyboardOpen] = useState(false)
+  const [position, setPosition] = useState({ x: 0, y: 0 })
+  const cancelClose = () => { if (timerRef.current) clearTimeout(timerRef.current); timerRef.current = null }
+  const scheduleClose = () => { cancelClose(); timerRef.current = setTimeout(() => setOpen(false), 200) }
+  const show = (keyboard: boolean) => {
+    cancelClose()
+    scope?.closeSubmenuRef.current?.()
+    setKeyboardOpen(keyboard)
+    setOpen(true)
+  }
+
+  useEffect(() => () => cancelClose(), [])
+  useLayoutEffect(() => {
+    if (!open || !scope?.submenuRef.current || !triggerRef.current || !scope.menuRef.current) return
+    const menu = scope.submenuRef.current
+    const parent = scope.menuRef.current.getBoundingClientRect()
+    const trigger = triggerRef.current.getBoundingClientRect()
+    const margin = 8
+    const width = menu.offsetWidth
+    const height = menu.offsetHeight
+    const x = parent.right + width <= window.innerWidth - margin ? parent.right - 1 : Math.max(margin, parent.left - width + 1)
+    const y = Math.max(margin, Math.min(trigger.top, window.innerHeight - height - margin))
+    setPosition({ x, y })
+    const close = (restoreFocus?: boolean) => { setOpen(false); if (restoreFocus) triggerRef.current?.focus({ preventScroll: true }) }
+    scope.closeSubmenuRef.current = close
+    if (keyboardOpen) menu.querySelector<HTMLButtonElement>('[data-menu-item]:not(:disabled)')?.focus({ preventScroll: true })
+    return () => { if (scope.closeSubmenuRef.current === close) scope.closeSubmenuRef.current = null }
+  }, [open, keyboardOpen, scope])
+
+  return <>
+    <ContextMenuItem aria-haspopup="menu" aria-expanded={open} onPointerEnter={() => show(false)} onPointerLeave={scheduleClose} onClick={() => show(true)} onKeyDown={(event) => { if (event.key === 'ArrowRight') { event.preventDefault(); show(true) } }}>
+      <span ref={(node) => { triggerRef.current = node?.closest('button') ?? null }} className="flex items-center justify-between">{label}<ChevronRight size={14} /></span>
+    </ContextMenuItem>
+    {open && scope && createPortal(
+      <div ref={scope.submenuRef} role="menu" aria-label={label} data-context-submenu="true" onPointerEnter={cancelClose} onPointerLeave={scheduleClose} className="gm-menu-surface fixed z-[1101] max-h-[70vh] min-w-[168px] overflow-y-auto rounded-[var(--gm-radius-floating)] border bg-gm-surface-elevated py-1.5" style={{ left: position.x, top: position.y }}>
+        {children}
+      </div>, document.body,
+    )}
+  </>
 }
 
 export function ContextMenuItem({
@@ -160,7 +224,7 @@ export function ContextMenuItem({
       aria-selected={role === 'option' ? selected : undefined}
       onClick={onClick}
       disabled={disabled}
-      className={`${MENU_OPTION_FEEDBACK_CLASS} mx-1.5 flex w-[calc(100%-0.75rem)] items-center gap-2 rounded-md px-2 py-1.5 text-left text-caption font-medium text-gm-text disabled:cursor-not-allowed disabled:opacity-45 ${className}`}
+      className={`${MENU_OPTION_FEEDBACK_CLASS} mx-1.5 flex w-[calc(100%-0.75rem)] items-center gap-2 rounded-[var(--gm-radius-control)] px-2 py-1.5 text-left text-[15px] font-normal leading-normal text-gm-text disabled:cursor-not-allowed ${className}`}
     >
       <span className="min-w-0 flex-1">{children}</span>
       {selected && <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="shrink-0"><path d="m5 12 4 4L19 6" /></svg>}
@@ -170,22 +234,17 @@ export function ContextMenuItem({
 
 export function ContextMenuGroupTitle({
   children,
-  variant = 'default',
 }: {
   children: React.ReactNode
   variant?: 'default' | 'strong'
 }) {
-  const className = variant === 'strong'
-    ? 'mx-1.5 mt-1 rounded-md border-l-2 border-gm-text-secondary/75 bg-gm-primary-subtle/25 px-2 py-1 text-[10px] font-medium uppercase leading-none tracking-[0.14em] text-gm-text-tertiary'
-    : 'mx-1.5 mt-1 rounded-md border-l-2 border-gm-primary/45 bg-gm-primary-subtle/25 px-2 py-1 text-[10px] font-medium uppercase leading-none tracking-[0.14em] text-gm-text-tertiary'
-
   return (
-    <div className={className}>
+    <div className="gm-menu-group-title mx-1.5 mt-1 flex items-center gap-2 px-2 py-1 text-micro font-semibold text-gm-text-secondary">
       {children}
     </div>
   )
 }
 
 export function ContextMenuSeparator() {
-  return <div className="my-1 h-px bg-gm-border-subtle" />
+  return <div role="separator" className="h-2" />
 }

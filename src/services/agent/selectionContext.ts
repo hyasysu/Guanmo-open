@@ -21,6 +21,7 @@ export interface SelectionContextChunk {
 
 export interface SelectionContextWindow {
   chunks: SelectionContextChunk[]
+  hasTextOutsideSelection: boolean
   diagnostics: {
     level: 1 | 2
     totalTokens: number
@@ -239,7 +240,7 @@ export function buildSelectionContextWindow(
   const currentIndex = matchingIndexes[0] ?? (headingScope ? -1 : nearestChunkIndex(chunks, selectionRange))
   if (currentIndex < 0) {
     return headingScope
-      ? { chunks: [], diagnostics: { level, totalTokens: 0, candidates: [], emptyReason: 'heading-without-content' } }
+      ? { chunks: [], hasTextOutsideSelection: false, diagnostics: { level, totalTokens: 0, candidates: [], emptyReason: 'heading-without-content' } }
       : null
   }
   const lastCurrentIndex = matchingIndexes[matchingIndexes.length - 1] ?? currentIndex
@@ -255,8 +256,8 @@ export function buildSelectionContextWindow(
   const afterBoundary = headingScope && (direction === 'after' || direction === 'both')
     ? headingScopeLastIndex + 1
     : chunks.length
-  const selectIndexes = (maxTokens: number) => direction === 'auto'
-    ? selectContextIndexes(chunks, currentChunk, currentIndex, lastCurrentIndex, maxTokens)
+  const selectIndexes = (maxTokens: number, initialIndexes?: Set<number>) => direction === 'auto'
+    ? selectContextIndexes(chunks, currentChunk, currentIndex, lastCurrentIndex, maxTokens, initialIndexes)
     : selectDirectionalIndexes(
       chunks,
       currentChunk,
@@ -269,14 +270,21 @@ export function buildSelectionContextWindow(
   const levelOne = selectIndexes(LEVEL_1_MAX_TOKENS)
   const cumulative = level === 1
     ? levelOne
-    : selectIndexes(LEVEL_2_MAX_TOKENS)
+    : selectIndexes(LEVEL_2_MAX_TOKENS, levelOne.selected)
   const selectedIndexes = level === 1
     ? cumulative.selected
     : new Set([...cumulative.selected].filter((index) => !levelOne.selected.has(index)))
+  let hasTextOutsideSelection = false
   const outputChunks = chunks.flatMap((chunk, index): SelectionContextChunk[] => {
-    if (level === 1 && index === currentIndex) return [toOutputChunk('current', currentChunk)]
-    if (!selectedIndexes.has(index)) return []
-    return [toOutputChunk(index < currentIndex ? 'before' : 'after', chunk)]
+    const isCurrent = level === 1 && index === currentIndex
+    if (!isCurrent && !selectedIndexes.has(index)) return []
+    const output = isCurrent ? currentChunk : chunk
+    hasTextOutsideSelection ||= Boolean(
+      content.slice(output.start, Math.min(output.end, selectionRange.from)).trim()
+      || content.slice(Math.max(output.start, selectionRange.to), output.end).trim(),
+    )
+    const role = isCurrent ? 'current' : index < currentIndex ? 'before' : 'after'
+    return [toOutputChunk(role, output)]
   })
   const totalTokens = estimateSemanticTokens(currentChunk.content)
     + [...cumulative.selected].reduce((sum, index) => sum + estimateSemanticTokens(chunks[index].content), 0)
@@ -306,7 +314,7 @@ export function buildSelectionContextWindow(
     }),
   }
 
-  return { chunks: outputChunks, diagnostics }
+  return { chunks: outputChunks, hasTextOutsideSelection, diagnostics }
 }
 
 export function serializeSelectionContextWindow(

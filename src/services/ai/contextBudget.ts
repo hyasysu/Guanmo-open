@@ -34,10 +34,10 @@ export function isModelContextOverflowError(error: unknown): boolean {
 
 // 请求副本的对象身份标记；不改变消息字段、Provider payload 或持久化格式。
 const currentTurnStarts = new WeakSet<ModelMessage>()
-const compactableReadGroups = new WeakMap<ModelMessage, string>()
+const compactableReadGroups = new WeakSet<ModelMessage>()
 
-export function markCompactableReadGroup(message: ModelMessage, identity = message.content): void {
-  compactableReadGroups.set(message, identity)
+export function markCompactableReadGroup(message: ModelMessage): void {
+  compactableReadGroups.add(message)
 }
 
 export function markCurrentTurnStart(message: ModelMessage): void {
@@ -82,9 +82,9 @@ function findDuplicateReadMessages(messages: ModelMessage[], start: number): Set
   for (let i = messages.length - 1; i > start; i--) {
     const result = messages[i]
     const call = messages[i - 1]
-    const identity = compactableReadGroups.get(call)
-    if (identity === undefined || 'tool_calls' in call || result.role !== 'user') continue
-    const key = JSON.stringify([identity, result.content])
+    if (!compactableReadGroups.has(call) || 'tool_calls' in call || result.role !== 'user') continue
+    const normalizedCall = call.content.replace(/^(?:调用工具|复用本轮工具结果):\s*/, '')
+    const key = JSON.stringify([normalizedCall, result.content])
     if (seen.has(key)) {
       removed.add(i - 1)
       removed.add(i)

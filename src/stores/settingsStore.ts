@@ -33,6 +33,7 @@ export { THEME_IDS, resolveLastLightThemeId, resolveThemeId }
 export type { NonDarkThemeId, ThemeId }
 
 interface EditorSettings {
+  tocStyle: 'list' | 'overview'
   previewScrollDamping: number
   fontSize: number
   lineHeight: number
@@ -61,6 +62,7 @@ export type AiAvatarStyle = typeof AI_AVATAR_STYLES[number]
 
 interface AppearanceSettings extends AppearanceConfigV1 {
   customCursorEnabled: boolean
+  aiAssistantName: string
   aiAvatarStyle: AiAvatarStyle
   aiAssistantFontSize: AiAssistantFontSize
   fullscreenTransitionEnabled: boolean
@@ -82,6 +84,13 @@ interface UsageTrackingSettings {
   enabled: boolean
 }
 
+interface ProactiveCareSettings {
+  enabled: boolean
+  durationEnabled: boolean
+  holidayEnabled: boolean
+  systemNotificationsEnabled: boolean
+}
+
 interface SettingsState {
   statusDisplay: StatusDisplay
   updateStatusDisplay: (settings: Partial<StatusDisplay>) => void
@@ -91,6 +100,7 @@ interface SettingsState {
   webSearch: WebSearchConfig
   knowledge: KnowledgeSettings
   usageTracking: UsageTrackingSettings
+  proactiveCare: ProactiveCareSettings
   aiShortcutActions: AiShortcutAction[]
   customChatPresets: CustomPreset[]
   customEmbeddingPresets: CustomPreset[]
@@ -105,6 +115,7 @@ interface SettingsState {
   applyWebRuntimeApiKeys: (keys: { chatApiKey: string; webSearchApiKey: string }) => void
   applyDesktopCredentialStatus: (kind: ApiConnection['kind'], configured: boolean, revision: number) => void
   updateUsageTrackingSettings: (settings: Partial<UsageTrackingSettings>) => void
+  updateProactiveCareSettings: (settings: Partial<ProactiveCareSettings>) => void
   setAiShortcutActions: (actions: AiShortcutAction[]) => void
   resetAiShortcutActions: () => void
   addCustomChatPreset: (preset: CustomPreset) => void
@@ -112,6 +123,7 @@ interface SettingsState {
   addCustomEmbeddingPreset: (preset: CustomPreset) => void
   removeCustomEmbeddingPreset: (id: string) => void
   addCustomTheme: (theme: CustomThemeDefinition) => boolean
+  updateCustomTheme: (theme: CustomThemeDefinition) => boolean
   removeTheme: (themeId: ThemeId) => boolean
   restoreDefaultThemes: () => void
 }
@@ -144,6 +156,7 @@ function resolveFullscreenBackgroundScene(value: unknown): AppearanceSettings['f
 }
 
 const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
+  tocStyle: 'list',
   previewScrollDamping: PREVIEW_SCROLL_DAMPING.default,
   fontSize: 14,
   lineHeight: 1.65,
@@ -166,6 +179,7 @@ const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
 const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
   ...DEFAULT_APPEARANCE_CONFIG_V1,
   customCursorEnabled: false,
+  aiAssistantName: 'Momo',
   aiAvatarStyle: 'sprite',
   aiAssistantFontSize: 14,
   fullscreenTransitionEnabled: true,
@@ -201,6 +215,13 @@ const DEFAULT_USAGE_TRACKING_SETTINGS: UsageTrackingSettings = {
   enabled: true,
 }
 
+const DEFAULT_PROACTIVE_CARE_SETTINGS: ProactiveCareSettings = {
+  enabled: true,
+  durationEnabled: true,
+  holidayEnabled: true,
+  systemNotificationsEnabled: false,
+}
+
 export function resolveAiAvatarStyle(
   appearance: unknown,
   current: { appearance: AppearanceSettings },
@@ -226,6 +247,7 @@ export const useSettingsStore = create<SettingsState>()(
       webSearch: DEFAULT_WEB_SEARCH,
       knowledge: DEFAULT_KNOWLEDGE_SETTINGS,
       usageTracking: DEFAULT_USAGE_TRACKING_SETTINGS,
+      proactiveCare: DEFAULT_PROACTIVE_CARE_SETTINGS,
       aiShortcutActions: createDefaultAiShortcutActions(),
       customChatPresets: [],
       customEmbeddingPresets: [],
@@ -283,6 +305,9 @@ export const useSettingsStore = create<SettingsState>()(
 
       updateUsageTrackingSettings: (settings) =>
         set((s) => ({ usageTracking: { ...s.usageTracking, ...settings } })),
+
+      updateProactiveCareSettings: (settings) =>
+        set((s) => ({ proactiveCare: { ...s.proactiveCare, ...settings } })),
 
       setAiShortcutActions: (actions) =>
         set({ aiShortcutActions: actions.map((action) => ({ ...action })) }),
@@ -372,6 +397,34 @@ export const useSettingsStore = create<SettingsState>()(
           return { appearance }
         })
         return added
+      },
+
+      updateCustomTheme: (theme) => {
+        let updated = false
+        set((s) => {
+          const slots = [...s.appearance.themeSlots] as [ThemeSlot, ThemeSlot]
+          const slotIndex = slots.findIndex((slot) => slot?.kind === 'custom' && slot.theme.id === theme.id)
+          if (slotIndex < 0) return s
+          const currentRegistry = createAppearanceRegistry(slots)
+          const duplicate = currentRegistry.themes.some((entry) => (
+            entry.id !== theme.id
+            && entry.label.trim().toLocaleLowerCase() === theme.label.trim().toLocaleLowerCase()
+          ))
+          if (duplicate) return s
+
+          slots[slotIndex] = { kind: 'custom', theme }
+          const registry = createAppearanceRegistry(slots)
+          setAppearanceRegistry(registry)
+          const appearance: AppearanceSettings = {
+            ...s.appearance,
+            themeSlots: slots,
+            version: DEFAULT_APPEARANCE_CONFIG_V1.version,
+          }
+          applyDocumentTheme(appearance.themeId)
+          updated = true
+          return { appearance }
+        })
+        return updated
       },
 
       removeTheme: (themeId) => {
@@ -514,7 +567,7 @@ export const useSettingsStore = create<SettingsState>()(
               fullscreenContentPadding: legacyFullscreenContentPadding,
               ...cleanSaved
             } = savedEditor as Record<string, unknown>
-            const mergedEditor = { ...current.editor, ...cleanSaved, previewScrollDamping: normalizePreviewScrollDamping(cleanSaved.previewScrollDamping) }
+            const mergedEditor = { ...current.editor, ...cleanSaved, tocStyle: cleanSaved.tocStyle === 'overview' || cleanSaved.tocStyle === 'wheel' ? 'overview' as const : 'list' as const, previewScrollDamping: normalizePreviewScrollDamping(cleanSaved.previewScrollDamping) }
             const fullscreenContentPaddingPercent = resolveFullscreenContentPaddingPercent(
               cleanSaved.fullscreenContentPaddingPercent,
               legacyFullscreenContentPadding,
@@ -588,6 +641,9 @@ export const useSettingsStore = create<SettingsState>()(
                 : Boolean(savedAppearance.fullscreenBackgroundPath) && !legacyBackgroundHidden,
               fullscreenBackgroundScene: resolveFullscreenBackgroundScene(savedAppearance.fullscreenBackgroundScene),
               ...resolved,
+              aiAssistantName: typeof savedAppearance.aiAssistantName === 'string'
+                ? savedAppearance.aiAssistantName
+                : DEFAULT_APPEARANCE_SETTINGS.aiAssistantName,
               themeId,
               lastLightThemeId,
             }
@@ -601,6 +657,19 @@ export const useSettingsStore = create<SettingsState>()(
             ...current.usageTracking,
             ...(saved.usageTracking || {}),
           },
+          proactiveCare: (() => {
+            const savedCare = (saved.proactiveCare ?? {}) as Partial<ProactiveCareSettings>
+            return {
+              enabled: typeof savedCare.enabled === 'boolean' ? savedCare.enabled : current.proactiveCare.enabled,
+              durationEnabled: typeof savedCare.durationEnabled === 'boolean' ? savedCare.durationEnabled : current.proactiveCare.durationEnabled,
+              holidayEnabled: typeof savedCare.holidayEnabled === 'boolean'
+                ? savedCare.holidayEnabled
+                : current.proactiveCare.holidayEnabled,
+              systemNotificationsEnabled: typeof savedCare.systemNotificationsEnabled === 'boolean'
+                ? savedCare.systemNotificationsEnabled
+                : current.proactiveCare.systemNotificationsEnabled,
+            }
+          })(),
           aiShortcutActions: Object.prototype.hasOwnProperty.call(saved, 'aiShortcutActions')
             ? normalizeAiShortcutActions(saved.aiShortcutActions)
             : current.aiShortcutActions,

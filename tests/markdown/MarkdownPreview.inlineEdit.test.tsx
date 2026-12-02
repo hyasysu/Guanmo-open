@@ -309,6 +309,14 @@ describe('MarkdownPreview 预览内源码编辑', () => {
     await waitFor(() => expect(document.querySelector('.cm-editor')).toBeInTheDocument())
   })
 
+  it('前置语言标记随代码块进入源码编辑', { timeout: 15000 }, async () => {
+    const content = 'js\n\n```\nconst value = 1\n```'
+    renderPreview({ content })
+    altClick(screen.getByRole('button', { name: '复制 js 代码' }))
+    await waitFor(() => expect(document.querySelector('.cm-content')).toHaveTextContent('js'), { timeout: 10000 })
+    expect(document.querySelector('.cm-content')).toHaveTextContent('const value = 1')
+  })
+
   it('Alt+点击代码块按钮进入完整代码块编辑', async () => {
     renderPreview({ content: '```ts\nconst value = 1\n```' })
     altClick(screen.getByRole('button', { name: '复制 ts 代码' }))
@@ -558,6 +566,37 @@ describe('MarkdownPreview 预览内源码编辑', () => {
     expect(anchor).toBeDefined()
     expect(anchor!.getBoundingClientRect().top - host.getBoundingClientRect().top)
       .toBeCloseTo(anchorViewportTopBefore, 0)
+  })
+
+  it.each([
+    ['增加', 'const a = 1\nconst b = 2', 'const a = 1\nconst b = 2\nconst c = 3'],
+    ['删除', 'const a = 1\nconst b = 2\nconst c = 3', 'const a = 1'],
+  ])('代码块%s内容后保存时不跳到文末', async (_label, before, after) => {
+    const user = userEvent.setup()
+    const host = document.createElement('div')
+    Object.defineProperties(host, {
+      clientHeight: { configurable: true, value: 100 },
+      clientWidth: { configurable: true, value: 600 },
+      scrollTop: { configurable: true, value: 1, writable: true },
+    })
+    document.body.appendChild(host)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return new DOMRect(0, 0, 600, 100)
+      if (this.dataset.mdBlockIndex !== undefined) {
+        return new DOMRect(0, Number.parseFloat(this.style.top || '0') - host.scrollTop, 600, 40)
+      }
+      return new DOMRect()
+    })
+    const content = `\`\`\`js\n${before}\n\`\`\`\n\n${Array.from({ length: 20 }, (_, i) => `后续段落 ${i}`).join('\n\n')}`
+    render(<MarkdownPreview content={content} documentKey="anchor-code" documentVersion={1} inlineEditEnabled onBlockCommit={async () => ({ status: 'applied' })} />, { container: host })
+    act(() => host.dispatchEvent(new Event('scroll')))
+    altClick(host.querySelector('[data-md-block-type="code"]')!)
+    const editor = await screen.findByRole('textbox')
+    await user.click(editor)
+    await user.keyboard(`{Control>}a{/Control}\`\`\`js\n${after}\n\`\`\``)
+    fireEvent.pointerDown(document.body)
+    await waitFor(() => expect(host.querySelector('.cm-editor')).not.toBeInTheDocument())
+    expect(host.scrollTop).toBeLessThan(200)
   })
 
   it('修改视口下方区块时不刷新上方 DOM，也不改阅读位置', async () => {
