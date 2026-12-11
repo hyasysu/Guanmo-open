@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { shouldUseAgent, validateSelectionContextReadLevel } from '../src/services/agent/executor'
 import { classifySelectionRequest, detectIntentScores, isDocumentRewriteIntent, isFileSummaryIntent, isLocalResearchIntent, shouldIncludeFullDocumentContext } from '../src/services/agent/intentDetector'
+import { makeRoutingDecision } from '../src/services/agent/routingService'
 import { buildMessagesForModel, prepareChatHistoryForModel, resolveAiAnswerMode } from '../src/services/aiChatMessages'
 import { getAgentScopeContext, setAgentScopeContext } from '../src/services/aiScope'
 import { useEditorStore } from '../src/stores/editorStore'
@@ -222,7 +223,7 @@ assert.equal(shouldUseAgent('记住我喜欢简洁回答', 0), true)
 assert.equal(shouldUseAgent('添加记忆 我偏好中文回答', 0), true)
 assert.equal(shouldUseAgent('保存记忆 我喜欢先看结论', 0), true)
 assert.equal(shouldUseAgent('我的地址是什么', 0), true)
-assert.equal(shouldUseAgent('把这段话润色一下', 1), true)
+assert.equal(shouldUseAgent('把这段话润色一下', 1), false)
 assert.equal(shouldUseAgent('覆写整个文件为新的版本', 1), true)
 assert.equal(shouldUseAgent('请调整这个文件的结构', 1), true)
 assert.equal(shouldUseAgent('再简洁些', 0), false)
@@ -237,6 +238,7 @@ assert.equal(shouldIncludeFullDocumentContext('把这段话润色一下'), false
 const selectionContext = {
   hasOpenFile: true,
   hasSelection: true,
+  hasEditableSelection: true,
   hasContextTags: true,
 }
 assert.doesNotMatch(BASE_SYSTEM_PROMPT, /普通问答和简单解释/)
@@ -264,15 +266,18 @@ const selectionDirectPrompt = selectionExplanationMessages.find((message) =>
 assert.ok(selectionDirectPrompt)
 assert.match(selectionDirectPrompt.content, /聊天历史只可用于术语消歧、识别大致领域和补充必要背景/)
 assert.match(selectionDirectPrompt.content, /不得把上一轮主题延续为本轮主线/)
-for (const query of ['总结这段', '请解释这段内容', '解释一下这个函数', '说明这里', '整理并提炼格式']) {
+for (const query of ['请解释这段内容', '解释一下这个函数', '说明这里']) {
   assert.equal(classifySelectionRequest(query, selectionContext), 'fast', query)
   assert.deepEqual(detectIntentScores(query, selectionContext).candidates, [], query)
 }
-for (const query of ['润色这段', '改写选区']) {
+for (const query of ['润色这段', '改写选区', '把这段话润色一下', '总结这段', '整理并提炼格式']) {
   assert.equal(classifySelectionRequest(query, selectionContext), 'fast', query)
-  const result = detectIntentScores(query, selectionContext)
+  const result = makeRoutingDecision(query, selectionContext)
   assert.equal(result.candidates.includes('file_write'), true, query)
   assert.equal(result.candidates.includes('file_read'), false, query)
+  assert.equal(result.requiresEditConfirmation, false, query)
+  const readOnly = makeRoutingDecision(query, { ...selectionContext, hasEditableSelection: false })
+  assert.equal(readOnly.candidates.includes('file_write'), false, query)
 }
 for (const query of ['翻译选中内容', '请翻译这段内容']) {
   assert.equal(classifySelectionRequest(query, selectionContext), 'fast', query)
@@ -285,13 +290,17 @@ for (const query of ['翻译并替换原文', '请把选中文本翻译后写回
   assert.equal(isDocumentRewriteIntent(query), true, query)
   const result = detectIntentScores(query, selectionContext)
   assert.deepEqual(result.candidates, ['file_write'], query)
+  assert.equal(makeRoutingDecision(query, selectionContext).requiresEditConfirmation, true, query)
 }
 assert.equal(isDocumentRewriteIntent('替换选中文本'), true)
-for (const query of ['结合上下文润色这段', '根据前后文改写选区', '优化标题层级']) {
+for (const query of ['结合上下文润色这段', '根据前后文改写选区']) {
   const result = detectIntentScores(query, selectionContext)
-  assert.equal(result.candidates.includes('file_write'), true, query)
-  assert.equal(result.candidates.includes('selection_context'), true, query)
+  assert.equal(result.required.includes('selection_context'), true, query)
+  assert.equal(result.required.includes('file_write'), false, query)
 }
+const headingRewrite = detectIntentScores('优化标题层级', selectionContext)
+assert.equal(headingRewrite.candidates.includes('file_write'), true)
+assert.equal(headingRewrite.candidates.includes('selection_context'), true)
 for (const query of ['为什么这样写', '这个函数为什么报错', '怎么推导', '这里和那个有什么区别', '这段是否正确', '如何改进这段']) {
   const result = detectIntentScores(query, selectionContext)
   assert.equal(classifySelectionRequest(query, selectionContext), 'fast', query)

@@ -5,17 +5,16 @@ import { webSearch, updateSearchConfig, type SearchResponse } from '@/services/w
 import { useEditorStore, type Tab } from '@/stores/editorStore'
 import { useChatStore } from '@/stores/chatStore'
 import { getAgentScopeContext } from '@/services/aiScope'
-import type { ContextTag } from '@/types/contextTag'
+import { matchesSelectionText, type ContextTag } from '@/types/contextTag'
 import type { ChatMessage, ChatMessageTag } from '@/services/ai/types'
 import { searchMemories, buildMemoryContextWithSources, loadMemorySourceContext } from '@/services/memory/memoryService'
 import { decodeMemoryEvidence } from '@/services/memory/memoryEvidence'
 import { loadMemories, listEmbeddingJobs } from '@/services/database/persistence'
-import { normalizeMemoryScopeKey } from '@/services/memory/memoryPolicy'
 import { readRememberedMarkdownFileForOpen } from '@/services/markdownFileOpenPolicy'
 import type { TextRange } from './editTarget'
 import { normalizeFilePath } from '@/services/pathIdentity'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { selectPrimaryWorkspacePath, useAppStore } from '@/stores/appStore'
+import { useAppStore } from '@/stores/appStore'
 import { getEmbeddingClient, getEmbeddingConfig, isEmbeddingReady } from '@/services/ai/aiClient'
 import {
   buildSelectionContextWindow,
@@ -40,11 +39,6 @@ function validateString(value: unknown, name: string): string | null {
     return `参数 "${name}" 必须是非空字符串`
   }
   return null
-}
-
-function memoryWorkspacePath(): string | null {
-  const scope = getAgentScopeContext()
-  return scope && 'workspacePath' in scope ? scope.workspacePath || null : selectPrimaryWorkspacePath(useAppStore.getState())
 }
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
@@ -300,25 +294,6 @@ function getLatestEditForTab(tabId: string) {
 function getSelectionRange(tag: ContextTag): TextRange | undefined {
   if (typeof tag.selectionFrom !== 'number' || typeof tag.selectionTo !== 'number') return undefined
   return { from: tag.selectionFrom, to: tag.selectionTo }
-}
-
-function isValidRange(content: string, range?: TextRange): range is TextRange {
-  return Boolean(
-    range
-    && range.from >= 0
-    && range.to >= range.from
-    && range.to <= content.length
-  )
-}
-
-function getCurrentSelectionTargetRange(
-  content: string,
-  initialRange: TextRange,
-  latestAppliedRange?: TextRange
-): TextRange | null {
-  if (isValidRange(content, latestAppliedRange)) return latestAppliedRange
-  if (isValidRange(content, initialRange)) return initialRange
-  return null
 }
 
 function getLatestAppliedRangeForSelection(tabId: string, tag: ContextTag): TextRange | undefined {
@@ -968,9 +943,8 @@ export function registerBuiltinTools() {
       const statuses = args.includeCandidates === false
         ? (['active'] as const)
         : (['active', 'candidate'] as const)
-      const workspacePath = memoryWorkspacePath()
       const allMemories = await loadMemories({ statuses: [...statuses], includeEmbedding: false,
-        scopeType: workspacePath ? 'project' : 'global', scopeKey: normalizeMemoryScopeKey('project', workspacePath) })
+        scopeType: 'global' })
 
       // 分页处理
       const page = clampNumber(args.page, 1, 1000, 1)
@@ -1094,12 +1068,10 @@ export function registerBuiltinTools() {
       let oldText = replaceWholeDocument ? tab.content : args.oldText as string
       let replaceRange: TextRange
       if (!replaceWholeDocument && targetedSelection && selectionRange) {
-        const latestAppliedRange = getLatestAppliedRangeForSelection(tab.id, targetedSelection)
-        const anchoredRange = getCurrentSelectionTargetRange(tab.content, selectionRange, latestAppliedRange)
-        if (!anchoredRange) {
+        if (!matchesSelectionText(targetedSelection, tab.content)) {
           return '替换失败：授权选区范围已失效。请重新框选目标文本后再次发起修改。'
         }
-        replaceRange = anchoredRange
+        replaceRange = selectionRange
         oldText = tab.content.slice(replaceRange.from, replaceRange.to)
       } else {
         const index = tab.content.indexOf(oldText)
@@ -1197,14 +1169,12 @@ export function registerBuiltinTools() {
       const batchEmbedding = isEmbeddingReady()
         ? async (texts: string[], signal?: AbortSignal) => getEmbeddingClient().batchEmbedding(texts, signal)
         : undefined
-      const workspacePath = context?.workspacePath === undefined ? memoryWorkspacePath() : context.workspacePath
       const memories = await searchMemories(args.query as string, {
         mode: 'strong',
         topK,
         embedding,
         batchEmbedding,
-        scopeType: workspacePath ? 'project' : 'global',
-        scopeKey: workspacePath,
+        scopeType: 'global',
         embeddingModel: getEmbeddingConfig()?.embeddingModel,
         signal: context?.signal,
       })
@@ -1324,7 +1294,7 @@ export function registerBuiltinTools() {
         category,
       }, {
         title: '保存长期记忆',
-        target: '本地长期记忆库',
+        target: '全局长期记忆',
         preview: String(args.content),
       })
     },

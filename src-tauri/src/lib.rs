@@ -24,6 +24,7 @@ mod perf_monitor;
 mod rag_index;
 mod reading_reminder_notifications;
 mod startup_metrics;
+mod window_state;
 mod window_transitions;
 mod workspace_search;
 use api_http::ApiOriginState;
@@ -1258,6 +1259,16 @@ fn inspect_reading_relink_candidate(
     open_relink_candidate(&app, &path).map(|(candidate, _guard)| candidate)
 }
 
+#[tauri::command]
+fn inspect_legacy_mark_candidate(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<(RelinkCandidate, String), String> {
+    let (candidate, guard) = open_relink_candidate(&app, &path)?;
+    let identity = workspace_file_identity(&guard).ok_or("无法获取文件身份，请重新选择")?;
+    Ok((candidate, identity))
+}
+
 fn open_workspace_relink_candidate(
     app: &tauri::AppHandle,
     root: &str,
@@ -2140,6 +2151,22 @@ pub fn run() {
             });
     }
 
+    #[cfg(desktop)]
+    {
+        // 主窗口状态记忆：只保存和恢复大小、位置、最大化，不恢复全屏、可见性和装饰，
+        // 且只跟踪主窗口。窗口保持隐藏，显示仍由前端在页面就绪后触发。
+        builder = builder.plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                )
+                .with_filter(|label| label == window_state::MAIN_WINDOW_LABEL)
+                .build(),
+        );
+    }
+
     builder
         .setup(|app| {
             // setup 回调开始 ≡ T2：Tauri 在事件循环 Ready 事件内先完成 config 窗口
@@ -2153,6 +2180,10 @@ pub fn run() {
                 if err != "unsupported_platform" {
                     eprintln!("failed to initialize Windows notifications: {err}");
                 }
+            }
+            // 插件已在窗口就绪阶段恢复状态；此时窗口仍隐藏，把越界的恢复结果约束回显示器工作区。
+            if let Some(window) = app.get_webview_window(window_state::MAIN_WINDOW_LABEL) {
+                window_state::ensure_main_window_within_work_area(&window);
             }
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -2236,10 +2267,12 @@ pub fn run() {
             database_transactions::load_reading_marks_page,
             database_transactions::delete_reading_mark,
             inspect_reading_relink_candidate,
+            inspect_legacy_mark_candidate,
             inspect_workspace_relink_candidate,
             database_transactions::read_relink_snapshot,
             database_transactions::commit_reading_relink,
             database_transactions::commit_reading_relink_batch,
+            database_transactions::commit_legacy_mark_migration,
             database_transactions::commit_workspace_relink,
             database_transactions::set_reading_artifact_organization,
             database_transactions::save_reading_artifact_category,
